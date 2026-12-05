@@ -108,6 +108,24 @@ async function main() {
   const kept = [{ id: 'a/b:free' }, { id: 'x-free' }, { id: 'paid/model' }, { id: 'priced', free: true }, { id: 'google/lyria-3', free: true }].filter(providers.usableWithoutKey).map((m) => m.id);
   pass('with no key, only free chat models are tried', kept.join(',') === 'a/b:free,x-free,priced', kept.join(','));
 
+  { const http = require('http'); let sawAuth = ''; let sawModel = '';
+        const gw = http.createServer((req, res) => {
+          sawAuth = req.headers.authorization || '';
+          if (req.url === '/v1/models') { res.setHeader('Content-Type', 'application/json'); res.end(JSON.stringify({ data: [{ id: 'llama-3.3-70b' }] })); return; }
+          let b = ''; req.on('data', (d) => { b += d; }); req.on('end', () => { try { sawModel = JSON.parse(b).model; } catch {} res.setHeader('Content-Type', 'text/event-stream');
+            res.write('data: ' + JSON.stringify({ choices: [{ delta: { content: 'hello from the gateway' } }] }) + '\n\n'); res.write('data: ' + JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }], usage: { prompt_tokens: 3, completion_tokens: 4 } }) + '\n\n'); res.end('data: [DONE]\n\n'); });
+        });
+        await new Promise((r) => gw.listen(0, '127.0.0.1', r)); const gwBase = 'http://127.0.0.1:' + gw.address().port + '/v1';
+        let said = ''; let ok = false; let ids = [];
+        try {
+          ids = (await providers.listModels('freellmapi', 'freellmapi-test1234', { freellmapi: gwBase }, { force: true })).map((m) => m.id);
+          await providers.streamChat({ provider: 'freellmapi', key: 'freellmapi-test1234', base: gwBase, model: 'auto', messages: [{ role: 'user', content: 'hi' }], onText: (t) => { said += t; } }); ok = true;
+        } catch (e) { said = String(e.message); }
+        gw.close();
+        pass('FreeLLMAPI: lists the gateway models plus auto, sends the key, and streams an answer', ok && said === 'hello from the gateway' && ids.includes('llama-3.3-70b') && ids.includes('auto') && ids.includes('auto:fast') && sawAuth === 'Bearer freellmapi-test1234' && sawModel === 'auto', JSON.stringify({ ids, sawAuth: sawAuth.slice(0, 14), sawModel, said }));
+        const fp = providers.byId('freellmapi'); pass('FreeLLMAPI: provider defaults to the local gateway and its address can be changed', fp && fp.base === 'http://localhost:3001/v1' && fp.editableBase === true);
+      }
+  
   const { layout } = require('../src/cli/input'); const { createRenderer } = require('../src/cli/markdown');
   const l = layout('abcdef\ngh', 7, 4);
   pass('the editor wraps long input and keeps the cursor in the right place', l.rows.join('|') === 'abcd|ef|gh' && l.at.row === 2 && l.at.col === 0, JSON.stringify(l));

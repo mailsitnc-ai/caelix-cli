@@ -13,6 +13,7 @@ const PROVIDERS = [
   { id: 'axforge', name: 'AxForge', base: 'https://api.axforge.ai/v1', keyHint: 'key', docs: 'https://console.axforge.ai/keys', note: 'Free: 3M tokens per 30 days, no card. Qwen, GLM and MiMo models with vision.' },
   { id: 'runcrate', name: 'Runcrate', base: 'https://api.runcrate.ai/v1', keyHint: 'key', docs: 'https://www.runcrate.ai/dashboard/api-keys', note: 'Free weekly allowance with a GitHub sign-in (account at least 30 days old). Only the free models are listed.' },
   { id: 'zai', name: 'Z.ai (GLM)', base: 'https://api.z.ai/api/paas/v4', editableBase: true, keyHint: 'id.secret', docs: 'https://z.ai/manage-apikey/apikey-list', note: 'Free models: GLM-4.7-Flash, GLM-4.5-Flash, GLM-4.6V-Flash. Use a key made at z.ai (not bigmodel.cn) with the base https://api.z.ai/api/paas/v4. A GLM Coding Plan key needs https://api.z.ai/api/coding/paas/v4 instead.' },
+  { id: 'freellmapi', name: 'FreeLLMAPI', base: 'http://localhost:3001/v1', editableBase: true, keyHint: 'freellmapi-…', docs: 'https://github.com/tashfeenahmed/freellmapi', note: 'A free gateway you run yourself (github.com/tashfeenahmed/freellmapi). It pools the free tiers of many providers behind one address. Start it, copy the unified key from its Keys page, and keep the base http://localhost:3001/v1 (change it if you host it elsewhere). The model "auto" lets it pick; "auto:fast" and "auto:smart" also work.' },
   { id: 'numes', name: 'Numes', base: 'https://api.numes.ai/api/v1', keyHint: 'key', docs: 'https://numes.ai/dashboard/keys' },
   { id: 'abliteration', name: 'Abliteration AI', base: 'https://api.abliteration.ai/v1', keyHint: 'key', docs: 'https://abliteration.ai' },
   { id: 'omniroute', name: 'OmniRoute', virtual: true, base: '', editableBase: true, keyOptional: true,
@@ -71,6 +72,10 @@ async function listModels(providerId, key, overrides, { force } = {}) {
   if (p.id === 'zai') { models = models.filter((m) => /^glm-[\d.]+v?-flash$/i.test(m.id)); models.forEach((m) => { m.free = true; }); } // only the Flash models are free; others answer 1113 (needs balance)
   if (p.id === 'runcrate') { models = models.filter((m) => RUNCRATE_FREE.test(m.id)); models.forEach((m) => { m.free = true; }); }
   if (p.id === 'axforge') models.forEach((m) => { m.free = true; });
+  if (p.id === 'freellmapi') { // the gateway's own routing names always work, even when /v1/models leaves them out
+    for (const [id, desc] of [['auto', 'Let FreeLLMAPI pick the best free model'], ['auto:fast', 'Prefer the fastest free model'], ['auto:smart', 'Prefer the most capable free model']]) if (!models.some((m) => m.id === id)) models.push({ id, name: id, provider: p.id, desc, free: true });
+    models.forEach((m) => { m.free = true; });
+  }
   archiveClaude(providerId, models); models = models.filter((m) => !isClaudeArchived(m.id));
   if (p.id === 'nvidia') models = models.filter((m) => !RE.nochat.test(m.id)); // NIM lists embedding / safety / vision-only functions that cannot chat
   models.sort((a, b) => a.id.localeCompare(b.id));

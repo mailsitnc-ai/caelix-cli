@@ -124,6 +124,8 @@ async function main() {
         gw.close();
         pass('FreeLLMAPI: lists the gateway models plus auto, sends the key, and streams an answer', ok && said === 'hello from the gateway' && ids.includes('llama-3.3-70b') && ids.includes('auto') && ids.includes('auto:fast') && sawAuth === 'Bearer freellmapi-test1234' && sawModel === 'auto', JSON.stringify({ ids, sawAuth: sawAuth.slice(0, 14), sawModel, said }));
         { const cand = providers.routeCandidates('auto/coding', { freellmapi: [{ id: 'codestral-latest', provider: 'freellmapi' }, { id: 'auto', provider: 'freellmapi' }, { id: 'llama-3.3-70b', provider: 'freellmapi' }] }); pass('OmniRoute: from FreeLLMAPI it only ever picks its own auto', cand.length === 1 && cand[0].model === 'auto', JSON.stringify(cand)); }
+      { const ag = require('../src/engine/agent'); const bad = [{ role: 'user', content: 'x' }, { role: 'assistant', content: null, tool_calls: [{ id: 'a', type: 'function', function: { name: 'Write', arguments: '{"path":"a.txt","content":"cut off in the mi' } }, { id: 'b', type: 'function', function: { name: 'Read', arguments: '{"path":"ok.txt"}' } }] }];
+        const fixed = ag.prepareMessages(bad); pass('a tool call with cut-off JSON is repaired before it is sent, and the good one is kept', fixed[1].tool_calls[0].function.arguments === '{}' && fixed[1].tool_calls[1].function.arguments === '{"path":"ok.txt"}' && bad[1].tool_calls[0].function.arguments.includes('cut off')); }
       const fp = providers.byId('freellmapi'); pass('FreeLLMAPI: provider defaults to the local gateway and its address can be changed', fp && fp.base === 'http://localhost:3001/v1' && fp.editableBase === true);
       }
   

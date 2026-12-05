@@ -17,7 +17,24 @@ const strip = (k, v) => (k === 'url' && typeof v === 'string' && v.startsWith('d
 const estTokens = (msgs) => Math.ceil(JSON.stringify(msgs, strip).length / 4);
 const textOf = (c) => (typeof c === 'string' ? c : Array.isArray(c) ? c.map((p) => (p.type === 'text' ? p.text : '[image]')).join(' ') : c == null ? '' : JSON.stringify(c));
 // only the two most recent image-carrying messages keep their pictures; older ones become a short note
+// a tool call whose arguments were cut off (reply hit its length limit) is saved with broken JSON; strict providers refuse the whole request for it
+function fixToolArgs(msgs) {
+  let changed = false;
+  const out = msgs.map((m) => {
+    if (m.role !== 'assistant' || !Array.isArray(m.tool_calls)) return m;
+    let bad = false;
+    const calls = m.tool_calls.map((tc) => {
+      const a = tc && tc.function && tc.function.arguments;
+      if (typeof a !== 'string') return tc;
+      try { const v = JSON.parse(a); if (v && typeof v === 'object' && !Array.isArray(v)) return tc; } catch (_) {}
+      bad = true; return { ...tc, function: { ...tc.function, arguments: '{}' } };
+    });
+    if (!bad) return m; changed = true; return { ...m, tool_calls: calls };
+  });
+  return changed ? out : msgs;
+}
 function prepareMessages(msgs) {
+  msgs = fixToolArgs(msgs);
   const idx = []; msgs.forEach((m, i) => { if (Array.isArray(m.content) && m.content.some((p) => p.type === 'image_url')) idx.push(i); });
   const keep = new Set(idx.slice(-2)); if (keep.size === idx.length) return msgs;
   return msgs.map((m, i) => (idx.includes(i) && !keep.has(i) ? { ...m, content: m.content.map((p) => (p.type === 'image_url' ? { type: 'text', text: '[earlier image omitted]' } : p)) } : m));
@@ -410,4 +427,4 @@ function rewind(rt, turn, { code, conversation }) {
   return { ok: true, restored: Array.from(new Set(restored)) };
 }
 
-module.exports = { callModel, routeAcross, omniChain, makeTitle, fallbackTitle, textOf, runTurn, compact, resetContext, breakdown, rewind, buildSystem, estTokens };
+module.exports = { prepareMessages, callModel, routeAcross, omniChain, makeTitle, fallbackTitle, textOf, runTurn, compact, resetContext, breakdown, rewind, buildSystem, estTokens };

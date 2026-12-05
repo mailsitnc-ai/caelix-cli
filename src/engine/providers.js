@@ -110,6 +110,7 @@ async function streamChat({ provider, key, base, model, messages, tools, signal,
   }
   if (!res.ok) {
     let t = ''; try { t = (await res.text()).slice(0, 400); } catch (_) {}
+    if (provider === 'freellmapi' && res.status === 503 && /No provider key/i.test(t)) { const e = new Error(`${p.name}: it has no key for the provider behind "${model}". Open the FreeLLMAPI Keys page and add a free key (Groq, Google AI Studio, OpenRouter...), then use the model "auto".`); e.status = 503; throw e; }
     const e = new Error(`${p.name}: HTTP ${res.status} ${t}`); e.status = res.status; throw e;
   }
   const out = { text: '', toolCalls: [], finish: null, usage: null };
@@ -235,8 +236,9 @@ const usableWithoutKey = (m) => (m.free || /(:|-|\/)free$/i.test(m.id)) && !/lyr
 function routeCandidates(objective, byProvider) {
   const obj = (objective || 'auto').replace(/^auto\/?/, '') || 'auto';
   const list = [];
-  for (const [pid, models] of Object.entries(byProvider)) {
+  for (let [pid, models] of Object.entries(byProvider)) {
     if (pid === 'omniroute' || pid === 'pretend') continue;
+    if (pid === 'freellmapi') models = models.filter((m) => m.id === 'auto'); // the gateway lists every model it knows, even without a key; only its own auto routing is safe to pick
     const ranked = models.map((m) => ({ ...m, s: score(obj, m) })).filter((m) => m.s >= 0).sort((a, b) => b.s - a.s);
     ranked.filter((m) => !isBenched(pid, m.id)).slice(0, 3).forEach((m, i) => list.push({ provider: pid, model: m.id, s: m.s - i * 0.5 - (byId(pid) && byId(pid).anonymous ? 3 : 0) }));
   }

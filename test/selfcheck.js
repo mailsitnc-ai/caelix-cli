@@ -126,6 +126,21 @@ async function main() {
         { const cand = providers.routeCandidates('auto/coding', { freellmapi: [{ id: 'codestral-latest', provider: 'freellmapi' }, { id: 'auto', provider: 'freellmapi' }, { id: 'llama-3.3-70b', provider: 'freellmapi' }] }); pass('OmniRoute: from FreeLLMAPI it only ever picks its own auto', cand.length === 1 && cand[0].model === 'auto', JSON.stringify(cand)); }
       { const ag = require('../src/engine/agent'); const bad = [{ role: 'user', content: 'x' }, { role: 'assistant', content: null, tool_calls: [{ id: 'a', type: 'function', function: { name: 'Write', arguments: '{"path":"a.txt","content":"cut off in the mi' } }, { id: 'b', type: 'function', function: { name: 'Read', arguments: '{"path":"ok.txt"}' } }] }];
         const fixed = ag.prepareMessages(bad); pass('a tool call with cut-off JSON is repaired before it is sent, and the good one is kept', fixed[1].tool_calls[0].function.arguments === '{}' && fixed[1].tool_calls[1].function.arguments === '{"path":"ok.txt"}' && bad[1].tool_calls[0].function.arguments.includes('cut off')); }
+      { const http = require('http'); const ag = require('../src/engine/agent'); const seen = [];
+        const gw = http.createServer((req, res) => {
+          if (req.url.endsWith('/models')) { res.setHeader('Content-Type', 'application/json'); res.end(JSON.stringify({ data: [{ id: 'aa-model' }, { id: 'bb-model' }] })); return; }
+          let b = ''; req.on('data', (d) => { b += d; }); req.on('end', () => { let m = ''; try { m = JSON.parse(b).model; } catch {} seen.push(m); res.setHeader('Content-Type', 'text/event-stream');
+            if (m !== 'aa-model') res.write('data: ' + JSON.stringify({ choices: [{ delta: { content: 'second model answered' } }] }) + '\n\n');
+            res.write('data: ' + JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }] }) + '\n\n'); res.end('data: [DONE]\n\n'); });
+        });
+        await new Promise((r) => gw.listen(0, '127.0.0.1', r)); const gwb = 'http://127.0.0.1:' + gw.address().port + '/v1'; const ev = [];
+        const env = { connected: () => ['coarena'], getCreds: () => ({ key: 'k', base: gwb }), bases: () => ({ coarena: gwb }), emit: (e) => ev.push(e), signal: undefined };
+        let said = ''; let got = null; let err = '';
+        try { got = await ag.routeAcross('auto', env, { messages: [{ role: 'user', content: 'hi' }] }, (t) => { said += t; }); } catch (e) { err = e.message; }
+        gw.close();
+        const routes = ev.filter((e) => e.type === 'route').map((e) => e.model); const fails = ev.filter((e) => e.type === 'route_fail');
+        pass('OmniRoute: a model that returns an empty reply is skipped and the next model answers', !err && got && got.text === 'second model answered' && said === 'second model answered' && routes.join(',') === 'aa-model,bb-model' && fails.length === 1 && /empty/.test(fails[0].error), JSON.stringify({ err, routes, fails: fails.map((f) => f.error), said }));
+        pass('an empty reply is recognised, a reply with words or a tool call is not', ag.emptyReply({ text: '  ', toolCalls: [] }) && !ag.emptyReply({ text: 'x', toolCalls: [] }) && !ag.emptyReply({ text: '', toolCalls: [{ id: 1 }] })); }
       const fp = providers.byId('freellmapi'); pass('FreeLLMAPI: provider defaults to the local gateway and its address can be changed', fp && fp.base === 'http://localhost:3001/v1' && fp.editableBase === true);
       }
   

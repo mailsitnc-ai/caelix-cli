@@ -71,6 +71,9 @@ function buildSystem(rt, env) {
 const OMNI_CHAIN = ['auto', 'auto/coding', 'auto/smart', 'auto/fast', 'auto/cheap'];
 function omniChain(first) { const at = OMNI_CHAIN.indexOf(first); return at < 0 ? [first, ...OMNI_CHAIN] : [first, ...OMNI_CHAIN.slice(at + 1), ...OMNI_CHAIN.slice(0, at)]; }
 
+// a reply with no words and no tool calls is a failed attempt, not an answer
+const emptyReply = (out) => !String((out && out.text) || '').trim() && !((out && out.toolCalls) || []).length;
+function emptyError() { const e = new Error('empty reply (no text and no tool call)'); e.status = 0; return e; }
 async function routeAcross(objective, env, args, onText) {
   const by = {};
   await Promise.all(env.connected().map(async (pid) => { try { const key = env.getCreds(pid).key; const all = await providers.listModels(pid, key, env.bases()); by[pid] = key ? all : all.filter(providers.usableWithoutKey); } catch (_) {} }));
@@ -85,7 +88,8 @@ async function routeAcross(objective, env, args, onText) {
       env.emit({ type: 'route', provider: cand.provider, model: cand.model });
       let started = false;
       try {
-        const out = await providers.streamChat({ ...args, onText: (t) => { started = true; onText && onText(t); }, provider: cand.provider, key: cr.key, base: cr.base, model: cand.model });
+        const out = await providers.streamChat({ ...args, onText: (t) => { if (String(t).trim()) started = true; onText && onText(t); }, provider: cand.provider, key: cr.key, base: cr.base, model: cand.model });
+        if (emptyReply(out)) throw emptyError();
         providers.markOk(cand.provider, cand.model); providers.sticky.set(obj, { provider: cand.provider, model: cand.model }); return out;
       } catch (e) { if (e.name === 'AbortError' || e.guard || started) throw e; lastErr = e; providers.markFailed(cand.provider, cand.model, e); env.emit({ type: 'route_fail', provider: cand.provider, model: cand.model, error: String(e.message).slice(0, 160) }); }
     }
@@ -136,7 +140,7 @@ async function callModelWith(rt, env, messages, tools, onText, onThinking) {
     const c = env.getCreds('omniroute');
     if (c.base) { // a self-hosted OmniRoute: use it first, and keep going through the connected providers if it fails
       let started = false;
-      try { return await providers.streamChat({ ...args, onText: (t) => { started = true; onText && onText(t); }, provider: 'omniroute', key: c.key, base: c.base, model: rt.model }); }
+      try { const out = await providers.streamChat({ ...args, onText: (t) => { if (String(t).trim()) started = true; onText && onText(t); }, provider: 'omniroute', key: c.key, base: c.base, model: rt.model }); if (emptyReply(out)) throw emptyError(); return out; }
       catch (e) { if (e.name === 'AbortError' || e.guard || started || !env.connected().length) throw e; env.emit({ type: 'route_fail', provider: 'omniroute', model: rt.model, error: String(e.message).slice(0, 160) }); }
     }
     return routeAcross(rt.model, env, args, onText);
@@ -427,4 +431,4 @@ function rewind(rt, turn, { code, conversation }) {
   return { ok: true, restored: Array.from(new Set(restored)) };
 }
 
-module.exports = { prepareMessages, callModel, routeAcross, omniChain, makeTitle, fallbackTitle, textOf, runTurn, compact, resetContext, breakdown, rewind, buildSystem, estTokens };
+module.exports = { emptyReply, prepareMessages, callModel, routeAcross, omniChain, makeTitle, fallbackTitle, textOf, runTurn, compact, resetContext, breakdown, rewind, buildSystem, estTokens };

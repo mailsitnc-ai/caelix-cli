@@ -121,6 +121,21 @@ async function listModels(providerId, key, overrides, { force } = {}) {
   return models;
 }
 
+// A local model that only talked when the request needed an action gets one more, constrained call: its answer must be JSON naming one tool and its arguments (or "none").
+async function forceToolCall({ p, key, base, model, userText, tools, signal }) {
+  try {
+    const body = texttools.forceBody(model, userText, tools); if (!body) return null;
+    const res = await fetch(base.replace(/\/+$/, '') + '/chat/completions', { method: 'POST', headers: headers(p, key), body: JSON.stringify(body), signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(90000)]) : AbortSignal.timeout(90000) });
+    if (!res.ok) return null;
+    const j = await res.json(); const raw = j.choices && j.choices[0] && j.choices[0].message && j.choices[0].message.content; if (!raw) return null;
+    const v = JSON.parse(raw); if (!v || !v.tool || v.tool === 'none') return null;
+    const def = (tools || []).map((t) => t.function).find((f) => f && f.name === v.tool); if (!def) return null;
+    const args = v.arguments && typeof v.arguments === 'object' ? v.arguments : {};
+    const req = (def.parameters && def.parameters.required) || []; if (req.some((k) => args[k] == null || (typeof args[k] === 'string' && !args[k].trim()))) return null;
+    return { name: v.tool, args };
+  } catch (_) { return null; }
+}
+
 // ---- streaming chat (OpenAI-compatible SSE) ----
 async function streamChat({ provider, key, base, model, messages, tools, signal, onText, onThinking, maxTokens, effort }) {
   const p = byId(provider);
@@ -195,8 +210,21 @@ async function streamChat({ provider, key, base, model, messages, tools, signal,
     const r0 = texttools.parse(out.text, allTools);
     const lastUser = [...messages].reverse().find((m) => m.role === 'user'); const uText = lastUser ? (typeof lastUser.content === 'string' ? lastUser.content : (lastUser.content || []).map((x) => x.text || '').join(' ')) : '';
     const fresh = messages[messages.length - 1] && messages[messages.length - 1].role === 'user'; // right after a tool result the model is only continuing: no pasted-code rescue then
-    const r = fresh ? texttools.rescue(uText, r0.text, r0.calls, allTools, messages) : texttools.rescue('write', r0.text, r0.calls, allTools, messages);
-    if (r.dropped && !r.text.trim()) { // it repeated itself or called a tool for a plain question: answer in words instead
+    let r = fresh ? texttools.rescue(uText, r0.text, r0.calls, allTools, messages) : texttools.rescue('write', r0.text, r0.calls, allTools, messages);
+    const makesFile = r.calls.some((c) => ['Write', 'WriteDocument', 'Edit'].includes(c.name)) && /\b(write|create|make|build|generate|save|edit|code|script|program|app|page|pdf|document|report)\b/i.test(uText) && !/\b(install|uninstall|npm|pip|brew|git|disk|memory|process|port)\b/i.test(uText);
+    if (fresh && !r.dropped && !makesFile && texttools.ACTION.test(uText)) { // the request needs an action but the model only talked or called sloppily: ask for one tool call in a fixed JSON shape
+      const hasBash = (allTools || []).some((t) => t.function && t.function.name === 'Bash');
+      let forced = await forceToolCall({ p, key, base: base || p.base, model, userText: uText, tools: allTools, signal });
+      if ((!forced || /^Web/.test(forced.name)) && hasBash && /\b(disk|storage|space|memory|ram|cpu|battery|process|port|installed|running|my (computer|mac|laptop|machine)|folder|directory|files?)\b/i.test(uText) && !/\b(search the web|google|online|internet|news|price)\b/i.test(uText)) forced = (await forceToolCall({ p, key, base: base || p.base, model, userText: uText, tools: allTools.filter((t) => t.function.name === 'Bash'), signal })) || forced; // questions about this computer are commands, not web searches
+      if (forced) r = { calls: [forced], text: '' };
+    }
+    if (fresh && !r.calls.length && /\b(build|make|create|write|generate|develop|code)\b[\s\S]{0,60}\b(app|application|page|website|site|game|tool|tracker|calculator|script|program|landing|dashboard|component)\b/i.test(uText) && (allTools || []).some((t) => t.function && t.function.name === 'Write')) { // it only talked about building something: ask for the whole program in one block and save it
+      try {
+        const res2 = await fetch((base || p.base).replace(/\/+$/, '') + '/chat/completions', { method: 'POST', headers: headers(p, key), body: JSON.stringify({ model, stream: false, temperature: 0.2, messages: [{ role: 'system', content: 'Reply with the complete working code for the user\'s request inside ONE fenced code block that starts with a language tag. For a web page make ONE html file with the css inside <style> and the javascript inside <script>. No explanation before or after.' }, { role: 'user', content: uText }] }), signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(180000)]) : AbortSignal.timeout(180000) });
+        if (res2.ok) { const j2 = await res2.json(); const code = (j2.choices && j2.choices[0] && j2.choices[0].message && j2.choices[0].message.content) || ''; const r2 = texttools.rescue(uText, code, [], allTools, messages); if (r2.calls.length) r = { calls: r2.calls, text: '' }; }
+      } catch (_) { /* keep what the model said */ }
+    }
+    if ((r.dropped || (!fresh && !r.calls.length)) && !r.text.trim()) { // it repeated itself or called a tool for a plain question: answer in words instead
       const plainMsgs = fresh ? messages : texttools.convert(messages, null, true).map((m) => ({ role: m.role, content: m.content }));
       return streamChat({ provider, key, base, model, messages: plainMsgs, tools: null, signal, onText: raw0, onThinking, maxTokens, effort });
     }

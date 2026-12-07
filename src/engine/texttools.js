@@ -47,9 +47,33 @@ function systemNote(tools) {
   L.push(ex.join('\n\n'));
   L.push('IMPORTANT: when the user asks you to create, write, save or change a file, a program, a script, a page or a PDF, you MUST do it with a tool block (Write / Edit / WriteDocument). Do not paste the code into the chat instead; the file does not exist until a tool block runs. After the result says it was saved, tell the user the path in one short sentence.');
   L.push('You CAN write and run code, create PDFs and documents, edit files and search the web through these tools. When the user asks for any of that, do it with a tool block instead of saying you cannot.');
-  L.push('Available tools (argument?:type means optional):\n' + fns.map((f) => `- ${f.name}(${paramList(f)}): ${oneLine(f.description, 110)}`).join('\n'));
+  const shown = fns.filter((f) => CORE.includes(f.name)); // a small model copes better with a short list of the tools that matter
+  L.push('Available tools (argument?:type means optional):\n' + (shown.length ? shown : fns).map((f) => `- ${f.name}(${paramList(f)}): ${oneLine(f.description, 110)}`).join('\n'));
   return L.join('\n\n');
 }
+const CORE = ['Bash', 'Read', 'Write', 'Edit', 'Glob', 'Grep', 'WriteDocument', 'WebSearch', 'WebFetch', 'LookAtPage'];
+
+// The full Code-mode prompt is long and its rules ("never type tool calls") confuse a small model, so it gets a short one with the same facts.
+function condenseSystem(content) {
+  const text = typeof content === 'string' ? content : '';
+  if (text.length < 1200) return text;
+  const keep = text.split('\n').filter((l) => /^(Working directory:|Platform:|Date:|Permission mode:)/.test(l));
+  const mem = text.indexOf('\nSaved memories'); const tail = mem >= 0 ? text.slice(mem, mem + 1500) : '';
+  const code = /Code mode/.test(text);
+  return ['You are CAELIX, a ' + (code ? 'coding agent that works on the user\'s computer inside their project folder' : 'helpful assistant') + '. Be direct and brief. Read a file before you edit it. Never claim something worked unless a tool result shows it.', ...keep].join('\n') + (tail ? '\n' + tail : '');
+}
+
+// One tool call forced out of a small model with a JSON schema, for requests that clearly need an action. Returns the request body to send.
+function forceBody(model, userText, tools, cwd) {
+  const fns = (tools || []).map((t) => t.function).filter((f) => f && ['Bash', 'Read', 'Glob', 'Grep', 'WebSearch', 'WebFetch'].includes(f.name)); // files and PDFs are handled elsewhere
+  if (!fns.length) return null;
+  const home = require('os').homedir(); const sh = fns.some((f) => f.name === 'Bash');
+  const variants = fns.map((f) => ({ type: 'object', properties: { tool: { const: f.name }, arguments: { type: 'object', properties: Object.fromEntries(Object.entries((f.parameters && f.parameters.properties) || {}).map(([k, v]) => [k, { type: v.type || 'string' }])), required: (f.parameters && f.parameters.required) || [] } }, required: ['tool', 'arguments'] }));
+  variants.push({ type: 'object', properties: { tool: { const: 'none' } }, required: ['tool'] });
+  const sys = 'You turn the user\'s request into exactly ONE tool call for an assistant that controls the user\'s computer (' + process.platform + (cwd ? ', working folder ' + cwd : '') + '). Tools:\n' + fns.map((f) => `- ${f.name}(${paramList(f)}): ${oneLine(f.description, 90)}`).join('\n') + `\nThe user's home folder is ${home} (Downloads is ${home}/Downloads, Desktop is ${home}/Desktop). Use full paths in commands.` + (sh ? `\nAnything about the computer, its files, folders, disk, memory, processes, installing or running software is a Bash command. Examples:\n"list my Downloads" -> {"tool":"Bash","arguments":{"command":"ls -la ${home}/Downloads"}}\n"how much disk space is free" -> {"tool":"Bash","arguments":{"command":"df -h /"}}\n"make a folder called x on my desktop" -> {"tool":"Bash","arguments":{"command":"mkdir -p ${home}/Desktop/x"}}\n"install the npm package lodash" -> {"tool":"Bash","arguments":{"command":"npm install lodash"}}\n"what is running on port 3000" -> {"tool":"Bash","arguments":{"command":"lsof -i :3000"}}\nUse WebSearch only for things on the internet (news, prices, facts), never for the user's own computer.` : '') + '\nIf the request is only a question or chat and needs no tool, answer {"tool":"none"}.';
+  return { model, stream: false, temperature: 0, messages: [{ role: 'system', content: sys }, { role: 'user', content: userText }], response_format: { type: 'json_schema', json_schema: { name: 'tool_call', schema: { anyOf: variants } } } };
+}
+const ACTION = /\b(run|execute|open|launch|start|stop|kill|list|ls|install|uninstall|check|create|make|delete|remove|move|copy|rename|mkdir|search|find|look up|download|git|npm|pip|brew|python|node|curl|ping|show|read|cat|what('s| is) (in|on|running)|how (much|many)|disk|memory|processes|folder|directory|terminal|command|file)\b/i;
 
 function renderCall(name, args) {
   const L = [`${MARK} ${name}`];
@@ -77,7 +101,7 @@ function convert(messages, tools, plain) {
   }
   if (plain) return out.map((m) => { if (m._res) { const { _res, ...r } = m; r.content += '\n(That was the real result. Now tell the user in one or two plain sentences what was done. Do not call anything else.)'; return r; } return m; });
   const note = systemNote(tools);
-  if (out[0] && out[0].role === 'system') out[0] = { ...out[0], content: (typeof out[0].content === 'string' ? out[0].content : '') + '\n\n' + note };
+  if (out[0] && out[0].role === 'system') out[0] = { ...out[0], content: condenseSystem(out[0].content) + '\n\n' + note };
   else out.unshift({ role: 'system', content: note });
   return out.map((m) => { if (m._res) { const { _res, ...r } = m; r.content += '\n(That was the real result. Continue the task or answer the user.)'; return r; } return m; });
 }
@@ -149,7 +173,7 @@ function parse(text, tools) {
     calls.push(call);
     at = after;
   }
-  plain = plain.replace(/\n{3,}/g, '\n\n').trim();
+  plain = plain.replace(/@@result[\s\S]*?(?:@@end|$)/g, '').replace(/\n{3,}/g, '\n\n').trim(); // a model sometimes echoes the result marker
   if (calls.length && (plain.match(/```/g) || []).length % 2 === 1) plain = plain.replace(/\n?```[\w_-]*\s*$/, '').trim(); // the model opened a code fence right before its block
   return { text: plain, calls };
 }
@@ -207,4 +231,4 @@ function rescue(userText, reply, calls, tools, history) {
   return { calls: [], text: reply };
 }
 
-module.exports = { rescue, systemNote, convert, streamFilter, parse, renderCall, MARK };
+module.exports = { rescue, systemNote, convert, streamFilter, parse, renderCall, forceBody, ACTION, condenseSystem, MARK };

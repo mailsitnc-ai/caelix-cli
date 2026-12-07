@@ -2,6 +2,8 @@
 // Provider registry, model listing and streaming chat for CAELIX.
 // Every provider is spoken to through the OpenAI-style chat-completions wire format.
 
+const texttools = require('./texttools');
+
 const PROVIDERS = [
   { id: 'gemini', name: 'Google Gemini', base: 'https://generativelanguage.googleapis.com/v1beta/openai', keyHint: 'AIza…', docs: 'https://aistudio.google.com/apikey' },
   { id: 'openrouter', name: 'OpenRouter', base: 'https://openrouter.ai/api/v1', keyHint: 'sk-or-…', docs: 'https://openrouter.ai/keys' },
@@ -42,6 +44,15 @@ const isLoopback = (u) => { try { const h = new URL(u).hostname.replace(/^\[|\]$
 const ollamaRoot = (base) => String(base || '').replace(/\/+$/, '').replace(/\/v1$/i, '');
 const localHelp = (root) => `Local model server not reachable at ${root || 'http://localhost:11434'}. Start it with "ollama serve", then run "ollama run ${LOCAL_MODEL}" once to load the model.`;
 // Quick health check + model discovery (GET /api/tags). Never throws.
+const toolCaps = new Map(); // model -> true/false: does Ollama say this model can call tools itself?
+async function localCanTools(base, model) {
+  if (toolCaps.has(model)) return toolCaps.get(model);
+  try {
+    const r = await fetch(ollamaRoot(base) + '/api/show', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ model }), signal: AbortSignal.timeout(2500) });
+    if (!r.ok) return true; const j = await r.json(); const ok = Array.isArray(j.capabilities) ? j.capabilities.includes('tools') : true;
+    toolCaps.set(model, ok); return ok;
+  } catch (_) { return true; }
+}
 async function localStatus(base, { timeout = 2500 } = {}) {
   const root = ollamaRoot(base || byId('local').base);
   if (!isLoopback(root)) return { online: false, root, models: [], hasDefault: false, error: 'The Local provider only talks to this computer. Use an address like http://localhost:11434.' };
@@ -116,7 +127,10 @@ async function streamChat({ provider, key, base, model, messages, tools, signal,
   const url = (base || p.base).replace(/\/+$/, '') + '/chat/completions';
   if (p.local && !isLoopback(base || p.base)) throw new Error('The Local provider only talks to this computer, so it will not send anything to ' + (base || p.base) + '. Use an address like http://localhost:11434/v1.');
   const body = { model, messages, stream: true, stream_options: { include_usage: true } };
-  if (tools && tools.length) { body.tools = tools; body.tool_choice = 'auto'; }
+  // Models without native tool support (like my-gemma-hybrid) are taught the tools in plain words and their tool blocks are read back
+  let textMode = false; const allTools = tools;
+  if (p.local && tools && tools.length && !(await localCanTools(base || p.base, model))) { textMode = true; body.messages = texttools.convert(messages, tools); body.temperature = 0.2; }
+  if (tools && tools.length && !textMode) { body.tools = tools; body.tool_choice = 'auto'; }
   if (maxTokens) body.max_tokens = maxTokens; else if (provider === 'openrouter') body.max_tokens = 8192; // OpenRouter otherwise reserves the model's full output size and refuses with 402 when credits are low
   if (effort && provider === 'openrouter') body.reasoning = { effort };
   let res;
@@ -124,7 +138,7 @@ async function streamChat({ provider, key, base, model, messages, tools, signal,
     try { res = await fetch(url, { method: 'POST', headers: headers(p, key), body: JSON.stringify(body), signal }); }
     catch (e) { if (p.local && e.name !== 'AbortError') { const le = new Error(localHelp(ollamaRoot(base || p.base))); le.status = 0; throw le; } throw e; }
     if (p.local && res.status === 400 && body.tools) { // small local models often cannot call tools: answer in plain text instead of failing
-      const t4 = await res.clone().text().catch(() => ''); if (/tool/i.test(t4)) { delete body.tools; delete body.tool_choice; continue; }
+      const t4 = await res.clone().text().catch(() => ''); if (/tool/i.test(t4)) { delete body.tools; delete body.tool_choice; textMode = true; toolCaps.set(model, false); body.messages = texttools.convert(messages, allTools); body.temperature = 0.2; continue; }
     }
     if (p.local && res.status === 404) { const t4 = await res.text().catch(() => ''); const le = new Error(/not found/i.test(t4) ? `Model "${model}" is not installed in Ollama. Run "ollama run ${model}" (or pick another local model).` : `Local server: HTTP 404 ${t4.slice(0, 200)}`); le.status = 404; throw le; }
     if (res.status === 402 && provider === 'openrouter' && attempt < 2) {
@@ -148,6 +162,7 @@ async function streamChat({ provider, key, base, model, messages, tools, signal,
   }
   const out = { text: '', toolCalls: [], finish: null, usage: null };
   const calls = [];
+  const raw0 = onText; if (textMode) { const f = texttools.streamFilter(raw0); onText = (t) => f.push(t); }
   const reader = res.body.getReader(); const dec = new TextDecoder(); let buf = '';
   try { for (;;) {
     const { done, value } = await reader.read();
@@ -176,6 +191,19 @@ async function streamChat({ provider, key, base, model, messages, tools, signal,
     }
   } } finally { reader.cancel().catch(() => {}); } // also closes the connection when a reply is cut off early
   out.toolCalls = calls.filter(Boolean).map((c, n) => ({ id: c.id || 'call_' + Date.now().toString(36) + n, name: c.name, args: c.args || '{}' }));
+  if (textMode) {
+    const r0 = texttools.parse(out.text, allTools);
+    const lastUser = [...messages].reverse().find((m) => m.role === 'user'); const uText = lastUser ? (typeof lastUser.content === 'string' ? lastUser.content : (lastUser.content || []).map((x) => x.text || '').join(' ')) : '';
+    const fresh = messages[messages.length - 1] && messages[messages.length - 1].role === 'user'; // right after a tool result the model is only continuing: no pasted-code rescue then
+    const r = fresh ? texttools.rescue(uText, r0.text, r0.calls, allTools, messages) : texttools.rescue('write', r0.text, r0.calls, allTools, messages);
+    if (r.dropped && !r.text.trim()) { // it repeated itself or called a tool for a plain question: answer in words instead
+      const plainMsgs = fresh ? messages : texttools.convert(messages, null, true).map((m) => ({ role: m.role, content: m.content }));
+      return streamChat({ provider, key, base, model, messages: plainMsgs, tools: null, signal, onText: raw0, onThinking, maxTokens, effort });
+    }
+    out.text = r.text;
+    out.toolCalls = r.calls.map((c, n) => ({ id: 'call_' + Date.now().toString(36) + n, name: c.name, args: JSON.stringify(c.args) }));
+    if (out.toolCalls.length) out.finish = 'tool_calls';
+  }
   return out;
 }
 

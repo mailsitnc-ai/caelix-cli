@@ -13,7 +13,7 @@ function parseSpec(text, fallbackProvider) {
 }
 const specName = (s) => (s ? `${s.provider}/${s.model}` : '(not set)');
 
-const usable = (host, id) => { const p = providers.byId(id); return !!p && (p.virtual || p.anonymous || host.keys.has(id)); };
+const usable = (host, id) => { const p = providers.byId(id); return !!p && (p.virtual || p.anonymous || p.local || host.keys.has(id)); };
 
 // provider menu, then model menu. Returns {provider, model} or null.
 async function pickModel(host, heading = 'Choose a provider', say = (s) => process.stdout.write(s + '\n')) {

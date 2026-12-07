@@ -14,6 +14,7 @@ const PROVIDERS = [
   { id: 'runcrate', name: 'Runcrate', base: 'https://api.runcrate.ai/v1', keyHint: 'key', docs: 'https://www.runcrate.ai/dashboard/api-keys', note: 'Free weekly allowance with a GitHub sign-in (account at least 30 days old). Only the free models are listed.' },
   { id: 'zai', name: 'Z.ai (GLM)', base: 'https://api.z.ai/api/paas/v4', editableBase: true, keyHint: 'id.secret', docs: 'https://z.ai/manage-apikey/apikey-list', note: 'Free models: GLM-4.7-Flash, GLM-4.5-Flash, GLM-4.6V-Flash. Use a key made at z.ai (not bigmodel.cn) with the base https://api.z.ai/api/paas/v4. A GLM Coding Plan key needs https://api.z.ai/api/coding/paas/v4 instead.' },
   { id: 'freellmapi', name: 'FreeLLMAPI', base: 'http://localhost:3001/v1', editableBase: true, keyHint: 'freellmapi-…', docs: 'https://github.com/tashfeenahmed/freellmapi', note: 'A free gateway you run yourself (github.com/tashfeenahmed/freellmapi). It pools the free tiers of many providers behind one address. Start it, copy the unified key from its Keys page, and keep the base http://localhost:3001/v1 (change it if you host it elsewhere). The model "auto" lets it pick; "auto:fast" and "auto:smart" also work.' },
+  { id: 'local', name: 'Local (My Gemma Hybrid)', local: true, base: 'http://localhost:11434/v1', editableBase: true, keyOptional: true, defaultModel: 'my-gemma-hybrid', keyHint: 'no key needed', docs: 'https://ollama.com', note: 'Runs on this computer through Ollama. No key, no internet: requests only go to localhost. Start it with: ollama serve, then: ollama run my-gemma-hybrid. Change the address if Ollama listens elsewhere on this computer.' },
   { id: 'numes', name: 'Numes', base: 'https://api.numes.ai/api/v1', keyHint: 'key', docs: 'https://numes.ai/dashboard/keys' },
   { id: 'abliteration', name: 'Abliteration AI', base: 'https://api.abliteration.ai/v1', keyHint: 'key', docs: 'https://abliteration.ai' },
   { id: 'omniroute', name: 'OmniRoute', virtual: true, base: '', editableBase: true, keyOptional: true,
@@ -35,6 +36,24 @@ const modelCache = new Map(); // providerId -> {at, models}
 
 function baseOf(p, overrides) { return ((overrides && overrides[p.id]) || p.base || '').replace(/\/+$/, ''); }
 
+// ---- Local provider (Ollama on this computer). Requests never leave localhost. ----
+const LOCAL_MODEL = 'my-gemma-hybrid';
+const isLoopback = (u) => { try { const h = new URL(u).hostname.replace(/^\[|\]$/g, '').toLowerCase(); return h === 'localhost' || h === '127.0.0.1' || h === '::1' || h.endsWith('.localhost'); } catch (_) { return false; } };
+const ollamaRoot = (base) => String(base || '').replace(/\/+$/, '').replace(/\/v1$/i, '');
+const localHelp = (root) => `Local model server not reachable at ${root || 'http://localhost:11434'}. Start it with "ollama serve", then run "ollama run ${LOCAL_MODEL}" once to load the model.`;
+// Quick health check + model discovery (GET /api/tags). Never throws.
+async function localStatus(base, { timeout = 2500 } = {}) {
+  const root = ollamaRoot(base || byId('local').base);
+  if (!isLoopback(root)) return { online: false, root, models: [], hasDefault: false, error: 'The Local provider only talks to this computer. Use an address like http://localhost:11434.' };
+  try {
+    const r = await fetch(root + '/api/tags', { signal: AbortSignal.timeout(timeout) });
+    if (!r.ok) return { online: false, root, models: [], hasDefault: false, error: 'Ollama answered HTTP ' + r.status + ' at ' + root };
+    const j = await r.json();
+    const models = (j.models || []).map((m) => ({ id: String(m.name || m.model).replace(/:latest$/, ''), size: m.size, params: m.details && m.details.parameter_size, tools: Array.isArray(m.capabilities) ? m.capabilities.includes('tools') : undefined })).filter((m) => m.id);
+    return { online: true, root, models, hasDefault: models.some((m) => m.id === LOCAL_MODEL), error: '' };
+  } catch (_) { return { online: false, root, models: [], hasDefault: false, error: localHelp(root) }; }
+}
+
 function headers(p, key) {
   const h = { 'Content-Type': 'application/json' };
   if (key) h.Authorization = 'Bearer ' + key;
@@ -47,6 +66,14 @@ async function listModels(providerId, key, overrides, { force } = {}) {
   if (!p) throw new Error('Unknown provider ' + providerId);
   if (providerId === 'pretend') return [{ id: 'pretend-1', name: 'Pretend AI', provider: 'pretend', desc: 'Offline scripted model' }];
   if (providerId === 'omniroute' && !baseOf(p, overrides)) return OMNI_MODELS.map((m) => ({ id: m.id, name: m.id, provider: 'omniroute', desc: m.desc }));
+  if (p.local) { // discovery from the local runtime; an offline server is a normal state with instructions, not a crash
+    const st = await localStatus(baseOf(p, overrides));
+    if (!st.online) throw new Error(st.error);
+    const ms = st.models.map((m) => ({ id: m.id, name: m.id, provider: p.id, free: true, local: true, desc: 'Local' + (m.params ? ' · ' + m.params : '') + (m.id === LOCAL_MODEL ? ' · default' : '') }));
+    if (!st.hasDefault) ms.unshift({ id: LOCAL_MODEL, name: LOCAL_MODEL, provider: p.id, free: true, local: true, desc: 'Local · default · not installed yet: run "ollama run ' + LOCAL_MODEL + '"' });
+    ms.sort((a, b) => (b.id === LOCAL_MODEL) - (a.id === LOCAL_MODEL) || a.id.localeCompare(b.id));
+    return ms;
+  }
   const c = modelCache.get(providerId);
   if (c && !force && Date.now() - c.at < 10 * 60 * 1000) return c.models;
   const base = baseOf(p, overrides);
@@ -87,13 +114,19 @@ async function listModels(providerId, key, overrides, { force } = {}) {
 async function streamChat({ provider, key, base, model, messages, tools, signal, onText, onThinking, maxTokens, effort }) {
   const p = byId(provider);
   const url = (base || p.base).replace(/\/+$/, '') + '/chat/completions';
+  if (p.local && !isLoopback(base || p.base)) throw new Error('The Local provider only talks to this computer, so it will not send anything to ' + (base || p.base) + '. Use an address like http://localhost:11434/v1.');
   const body = { model, messages, stream: true, stream_options: { include_usage: true } };
   if (tools && tools.length) { body.tools = tools; body.tool_choice = 'auto'; }
   if (maxTokens) body.max_tokens = maxTokens; else if (provider === 'openrouter') body.max_tokens = 8192; // OpenRouter otherwise reserves the model's full output size and refuses with 402 when credits are low
   if (effort && provider === 'openrouter') body.reasoning = { effort };
   let res;
   for (let attempt = 0; ; attempt++) {
-    res = await fetch(url, { method: 'POST', headers: headers(p, key), body: JSON.stringify(body), signal });
+    try { res = await fetch(url, { method: 'POST', headers: headers(p, key), body: JSON.stringify(body), signal }); }
+    catch (e) { if (p.local && e.name !== 'AbortError') { const le = new Error(localHelp(ollamaRoot(base || p.base))); le.status = 0; throw le; } throw e; }
+    if (p.local && res.status === 400 && body.tools) { // small local models often cannot call tools: answer in plain text instead of failing
+      const t4 = await res.clone().text().catch(() => ''); if (/tool/i.test(t4)) { delete body.tools; delete body.tool_choice; continue; }
+    }
+    if (p.local && res.status === 404) { const t4 = await res.text().catch(() => ''); const le = new Error(/not found/i.test(t4) ? `Model "${model}" is not installed in Ollama. Run "ollama run ${model}" (or pick another local model).` : `Local server: HTTP 404 ${t4.slice(0, 200)}`); le.status = 404; throw le; }
     if (res.status === 402 && provider === 'openrouter' && attempt < 2) {
       const t402 = await res.text().catch(() => ''); const m = /afford (\d+)/.exec(t402); const can = m ? Number(m[1]) : 0;
       if (can >= 256) { body.max_tokens = Math.max(256, can - 64); continue; }
@@ -237,7 +270,7 @@ function routeCandidates(objective, byProvider) {
   const obj = (objective || 'auto').replace(/^auto\/?/, '') || 'auto';
   const list = [];
   for (let [pid, models] of Object.entries(byProvider)) {
-    if (pid === 'omniroute' || pid === 'pretend') continue;
+    if (pid === 'omniroute' || pid === 'pretend' || pid === 'local') continue; // local is opt-in only: OmniRoute never falls back to or from it
     if (pid === 'freellmapi') models = models.filter((m) => m.id === 'auto'); // the gateway lists every model it knows, even without a key; only its own auto routing is safe to pick
     const ranked = models.map((m) => ({ ...m, s: score(obj, m) })).filter((m) => m.s >= 0).sort((a, b) => b.s - a.s);
     ranked.filter((m) => !isBenched(pid, m.id)).slice(0, 3).forEach((m, i) => list.push({ provider: pid, model: m.id, s: m.s - i * 0.5 - (byId(pid) && byId(pid).anonymous ? 3 : 0) }));
@@ -245,4 +278,4 @@ function routeCandidates(objective, byProvider) {
   return list.sort((a, b) => b.s - a.s);
 }
 
-module.exports = { isClaudeArchived, setArchiveFile, getArchive, isArchived, unarchive, probeModels, setHealthFile, isBenched, bench, markFailed, markOk, sticky, PROVIDERS, OMNI_MODELS, byId, baseOf, listModels, streamChat, routeCandidates, usableWithoutKey };
+module.exports = { localStatus, isLoopback, LOCAL_MODEL, isClaudeArchived, setArchiveFile, getArchive, isArchived, unarchive, probeModels, setHealthFile, isBenched, bench, markFailed, markOk, sticky, PROVIDERS, OMNI_MODELS, byId, baseOf, listModels, streamChat, routeCandidates, usableWithoutKey };

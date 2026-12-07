@@ -23,7 +23,7 @@ const keyed = () => providers.PROVIDERS.filter((p) => !p.virtual);
 
 function listKeys(host) {
   for (const p of keyed()) {
-    const state = host.keys.has(p.id) ? c.sky(host.keys.masked(p.id)) : p.anonymous ? c.dim('works without a key') : c.dim('no key');
+    const state = host.keys.has(p.id) ? c.sky(host.keys.masked(p.id)) : p.anonymous ? c.dim('works without a key') : p.local ? c.dim('local · no key needed (ollama serve)') : c.dim('no key');
     say(`  ${p.id.padEnd(14)}${state}`);
   }
 }
@@ -41,9 +41,10 @@ async function keysCommand(host, args, interactive = process.stdin.isTTY) {
   const need = () => { const p = keyed().find((x) => x.id === id); if (!p) throw new Error(`Unknown provider "${id || ''}". One of: ${keyed().map((x) => x.id).join(', ')}`); return p; };
   if (!verb && interactive) {
     const list = keyed();
-    const n = await input.select('API keys: pick a provider', list.map((p) => ({ label: p.name, hint: host.keys.has(p.id) ? host.keys.masked(p.id) : p.anonymous ? 'works without a key' : 'no key' })), { filter: true });
+    const n = await input.select('API keys: pick a provider', list.map((p) => ({ label: p.name, hint: host.keys.has(p.id) ? host.keys.masked(p.id) : p.anonymous ? 'works without a key' : p.local ? 'no key needed' : 'no key' })), { filter: true });
     if (n < 0) return;
     id = list[n].id;
+    if (list[n].local) { process.stdout.write('  Local needs no key. Start it with: ollama serve, then: ollama run my-gemma-hybrid. Use it with: caelix --model local/my-gemma-hybrid (change the address with: caelix keys base local <url>)\n'); return; }
     const act = host.keys.has(id) ? await input.select(list[n].name, [{ label: 'Replace the key' }, { label: 'Remove the key' }]) : 0;
     if (act < 0) return;
     verb = act === 1 ? 'remove' : 'add';
@@ -51,6 +52,7 @@ async function keysCommand(host, args, interactive = process.stdin.isTTY) {
   if (!verb || verb === 'list') return listKeys(host);
   if (verb === 'add') {
     const p = need();
+    if (p.local) return say(c.dim('  Local needs no key. Start it with: ollama serve, then: ollama run my-gemma-hybrid. Use it with: caelix --model local/my-gemma-hybrid (change the address with: caelix keys base local <url>)'));
     if (url) throw new Error('Do not put the key on the command line (it would stay in your shell history). Run: caelix keys add ' + id);
     if (p.docs) say(c.dim('  Get a key at ' + p.docs));
     const value = interactive ? await input.ask(`Paste your ${p.name} key:`, { hidden: true }) : await readStdin();

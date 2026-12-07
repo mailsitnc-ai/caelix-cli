@@ -141,6 +141,23 @@ async function main() {
         const routes = ev.filter((e) => e.type === 'route').map((e) => e.model); const fails = ev.filter((e) => e.type === 'route_fail');
         pass('OmniRoute: a model that returns an empty reply is skipped and the next model answers', !err && got && got.text === 'second model answered' && said === 'second model answered' && routes.join(',') === 'aa-model,bb-model' && fails.length === 1 && /empty/.test(fails[0].error), JSON.stringify({ err, routes, fails: fails.map((f) => f.error), said }));
         pass('an empty reply is recognised, a reply with words or a tool call is not', ag.emptyReply({ text: '  ', toolCalls: [] }) && !ag.emptyReply({ text: 'x', toolCalls: [] }) && !ag.emptyReply({ text: '', toolCalls: [{ id: 1 }] })); }
+      { const http = require('http'); let hits = []; let sawAuth = '';
+        const ol = http.createServer((req, res) => { hits.push(req.url); sawAuth = req.headers.authorization || '';
+          if (req.url === '/api/tags') { res.setHeader('Content-Type', 'application/json'); res.end(JSON.stringify({ models: [{ name: 'other:latest', details: { parameter_size: '3B' } }, { name: 'my-gemma-hybrid:latest', details: { parameter_size: '1B' }, capabilities: ['completion'] }] })); return; }
+          let b = ''; req.on('data', (d) => { b += d; }); req.on('end', () => { let j = {}; try { j = JSON.parse(b); } catch {} res.setHeader('Content-Type', 'text/event-stream');
+            if (j.tools) { res.statusCode = 400; res.setHeader('Content-Type', 'application/json'); res.end(JSON.stringify({ error: { message: 'registry.ollama.ai/library/my-gemma-hybrid does not support tools' } })); return; }
+            res.write('data: ' + JSON.stringify({ choices: [{ delta: { content: 'local answer' } }] }) + '\n\n'); res.write('data: ' + JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }] }) + '\n\n'); res.end('data: [DONE]\n\n'); }); });
+        await new Promise((r) => ol.listen(0, '127.0.0.1', r)); const root = 'http://127.0.0.1:' + ol.address().port; let said = ''; let chatErr = '';
+        const st = await providers.localStatus(root + '/v1'); const lm = await providers.listModels('local', '', { local: root + '/v1' }, { force: true });
+        pass('Local provider: discovers models from /api/tags with my-gemma-hybrid first, no key needed', st.online && st.hasDefault && lm[0].id === 'my-gemma-hybrid' && lm.length === 2 && lm.every((m) => m.local), JSON.stringify({ st: st.online, ids: lm.map((m) => m.id) }));
+        try { await providers.streamChat({ provider: 'local', key: '', base: root + '/v1', model: 'my-gemma-hybrid', messages: [{ role: 'user', content: 'hi' }], tools: [{ type: 'function', function: { name: 'Read', parameters: { type: 'object', properties: {} } } }], onText: (t) => { said += t; } }); } catch (e) { chatErr = e.message; }
+        pass('Local provider: streams a reply with no key header, and drops tools when the model cannot use them', said === 'local answer' && !chatErr && sawAuth === '', JSON.stringify({ said, chatErr, sawAuth }));
+        ol.close(); const off = await providers.localStatus(root + '/v1', { timeout: 800 }); let offErr = ''; try { await providers.listModels('local', '', { local: root + '/v1' }, { force: true }); } catch (e) { offErr = e.message; }
+        pass('Local provider: when the server is off it explains how to start it instead of crashing', !off.online && /ollama serve/.test(offErr) && /ollama run my-gemma-hybrid/.test(offErr), offErr);
+        let bad = ''; try { await providers.streamChat({ provider: 'local', key: '', base: 'https://api.example.com/v1', model: 'x', messages: [{ role: 'user', content: 'hi' }], onText() {} }); } catch (e) { bad = e.message; }
+        const badSt = await providers.localStatus('http://example.com:11434/v1');
+        pass('Local provider: refuses any address that is not this computer (nothing leaves localhost)', /only talks to this computer/.test(bad) && !badSt.online && /only talks to this computer/.test(badSt.error) && providers.isLoopback('http://localhost:11434/v1') && providers.isLoopback('http://[::1]:11434') && !providers.isLoopback('http://localhost.evil.com/v1') && !providers.isLoopback('http://10.0.0.5:11434'), bad);
+        pass('Local provider: OmniRoute never routes to it', providers.routeCandidates('auto', { local: [{ id: 'my-gemma-hybrid', provider: 'local', free: true }] }).length === 0); }
       const fp = providers.byId('freellmapi'); pass('FreeLLMAPI: provider defaults to the local gateway and its address can be changed', fp && fp.base === 'http://localhost:3001/v1' && fp.editableBase === true);
       }
   

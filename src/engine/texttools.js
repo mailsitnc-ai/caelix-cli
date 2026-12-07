@@ -173,14 +173,34 @@ function rescue(userText, reply, calls, tools, history) {
     if (!WANTS.test(u) && !new RegExp('\\.(' + CODE_EXT + ')\\b', 'i').test(u)) return { calls: [], text: reply, dropped: true };
     return { calls, text: reply };
   }
-  const fence = /```([\w+-]*)[ \t]*\n([\s\S]*?)```/.exec(reply);
-  const file = new RegExp('([\\w./-]+\\.(?:' + CODE_EXT + '))\\b', 'i').exec(u);
-  if (fence && file && has('Write') && /\b(write|create|make|save|build|generate)\b/i.test(u) && fence[2].trim()) {
-    return { calls: [{ name: 'Write', args: { file_path: file[1], content: fence[2].replace(/\s+$/, '') + '\n' } }], text: (reply.slice(0, fence.index) + reply.slice(fence.index + fence[0].length)).trim() };
+  // pasted code for a "build / write / make me X" request is saved as a file instead of being left in the chat
+  const LANG_EXT = { html: 'html', htm: 'html', javascript: 'js', js: 'js', typescript: 'ts', ts: 'ts', python: 'py', py: 'py', css: 'css', json: 'json', bash: 'sh', sh: 'sh', java: 'java', c: 'c', cpp: 'cpp', go: 'go', rust: 'rs', ruby: 'rb', php: 'php', swift: 'swift', kotlin: 'kt', sql: 'sql' };
+  const fences = [...reply.matchAll(/```([\w+-]*)[ \t]*\n([\s\S]*?)(?:```|$)/g)].filter((m) => (m[2].trim().split('\n').length >= 2 || new RegExp('\\.(' + CODE_EXT + ')\\b', 'i').test(u)) && !/^(tool|bash|sh|shell|zsh|console|terminal|text|txt|output)$/i.test(m[1] || 'x'));
+  const wantsCode = /\b(write|create|make|save|build|generate|code|develop|implement|design|program|script|app|page|site|game|tracker|tool|calculator)\b/i.test(u);
+  if (fences.length && wantsCode && has('Write')) {
+    const isHtml = (m) => /^html?$/i.test(m[1] || '') || /<!doctype|<html/i.test(m[2]);
+    let big = fences.find(isHtml) || fences.slice().sort((x, y) => y[2].length - x[2].length)[0]; const lang = (big[1] || '').toLowerCase();
+    if (isHtml(big)) { // models often split a page into html / css / js blocks: fold them into the one page
+      let page = big[2]; const css = fences.filter((m) => /^css$/i.test(m[1] || '')).map((m) => m[2].trim()).join('\n'); const js = fences.filter((m) => /^(js|javascript)$/i.test(m[1] || '')).map((m) => m[2].trim()).join('\n');
+      if (css) page = page.replace(/<link[^>]*rel=["']stylesheet["'][^>]*href=["'](?!https?:)[^"']+["'][^>]*>\s*/gi, ''); // links to files that were pasted as separate blocks
+      if (js) page = page.replace(/<script[^>]*src=["'](?!https?:)[^"']+["'][^>]*>\s*<\/script>\s*/gi, '');
+      if (css && !/<style/i.test(page)) page = /<\/head>/i.test(page) ? page.replace(/<\/head>/i, '<style>\n' + css + '\n</style>\n</head>') : '<style>\n' + css + '\n</style>\n' + page;
+      if (js && /<script[^>]*>([\s\S]{0,120}?)<\/script>/i.test(page) && !/<script[^>]*src=/i.test(page)) page = page.replace(/<script[^>]*>[\s\S]{0,120}?<\/script>/i, () => '<script>\n' + js + '\n</script>'); // an empty placeholder script is replaced by the real code
+      else if (js && !/<script/i.test(page)) page = /<\/body>/i.test(page) ? page.replace(/<\/body>/i, '<script>\n' + js + '\n</script>\n</body>') : page + '\n<script>\n' + js + '\n</script>\n';
+      big = [big[0], 'html', page];
+    }
+    const lang2 = (big[1] || '').toLowerCase(); const ext = LANG_EXT[lang2] || (/<html|<!doctype/i.test(big[2]) ? 'html' : '');
+    const named = new RegExp('((?:~|/)?[\\w./-]*[\\w-]+\\.(?:' + CODE_EXT + '))\\b', 'i'); // a file or path the user (or the reply) mentioned
+    const pm = named.exec(u) || /(?:save|saved|file|as|named|called)\s+(?:the code\s+)?(?:as\s+)?`?((?:~|\/)?[\w./-]*[\w-]+\.(?:py|js|ts|html?|css|json|sh|java|go|rs|rb|php|swift|kt|sql))`?/i.exec(reply);
+    let target = pm ? pm[1].trim() : ''; if (!target && ext) { const w = (u.match(/\b(todo|to-do|calculator|game|tracker|timer|clock|notes?|weather|chat|portfolio|landing|snake|quiz|blog|app|page|site)\b/i) || [])[1]; target = (w ? w.toLowerCase().replace('to-do', 'todo') : (ext === 'html' ? 'index' : 'main')) + '.' + ext; }
+    if (target) {
+      if (ext === 'html' && fences.length > 1) { /* keep css/js blocks too: tell the user, the html block is what gets saved */ }
+      return { calls: [{ name: 'Write', args: { file_path: target, content: big[2].replace(/\s+$/, '') + '\n' } }], text: '' };
+    }
   }
   const sh = [...reply.matchAll(/```(tool|bash|sh|shell|zsh|console|terminal)?[ \t]*\n([\s\S]*?)```/gi)].find((m) => (m[1] || /^\s*\$/.test(m[2])) && m[2].trim() && m[2].trim().split('\n').length <= 3);
   if (sh && has('Bash') && /\b(run|execute|list|ls|install|show me the files|git|npm|pip|node|python)\b/i.test(u)) return { calls: [{ name: 'Bash', args: { command: sh[2].trim().replace(/^\$\s*/gm, '') } }], text: '' };
-  if (!fence && has('WriteDocument') && /\bpdf\b/i.test(u) && /\b(make|create|write|save|generate|build)\b/i.test(u) && reply.trim().length > 20) {
+  if (!reply.includes('```') && has('WriteDocument') && /\bpdf\b/i.test(u) && /\b(make|create|write|save|generate|build)\b/i.test(u) && reply.trim().length > 20) {
     const nm = /\b(?:called|named|titled)\s+["']?([\w -]{1,40}?)["']?(?=\s+(?:about|on|with|that|for|which)\b|[.,!?]|$)/i.exec(u);
     return { calls: [{ name: 'WriteDocument', args: { filename: nm ? nm[1].trim().replace(/\s+/g, '-') : 'document', format: 'pdf', content: reply.trim() } }], text: '' };
   }

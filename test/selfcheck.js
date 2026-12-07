@@ -163,6 +163,8 @@ async function main() {
         const rd = tt.rescue('what is 2+2?', '', [{ name: 'Write', args: { file_path: 'x.js', content: '' } }], defs);
         const rb2 = tt.parse('Sure.\n@@tool WriteDocument\nfilename: doc.py\ncontent: <<<\nx = 1\n>>>\n@@end\nDone', defs);
         pass('Local tools: pasted code becomes a Write call, a PDF request becomes WriteDocument, a tool call for a plain question is dropped, code named as a document becomes a file', rs.calls.length === 1 && rs.calls[0].name === 'Write' && rs.calls[0].args.file_path === 'fizz.py' && rp.calls.length === 1 && rp.calls[0].name === 'WriteDocument' && rp.calls[0].args.format === 'pdf' && rp.calls[0].args.filename === 'cats' && rd.dropped && !rd.calls.length && rb2.calls[0].name === 'Write' && rb2.calls[0].args.file_path === 'doc.py' && rb2.text === 'Sure.\n\nDone', JSON.stringify({ rs, rp, rd, rb2 }));
+        const rt2 = tt.rescue('build me a to-do list tracker app', 'Okay, here is the code:\n```\n<!DOCTYPE html>\n<html></html>\n```\nSave the code as `/Users/me/Desktop/Todo.html`.', [], defs); const rt3 = tt.rescue('what is recursion?', 'e.g.\n```python\ndef f(n):\n  return f(n-1)\n```', [], defs);
+        pass('Local tools: a "build me an app" request with no file named still saves the pasted code (path taken from the reply), while a question with a code example does not', rt2.calls.length === 1 && rt2.calls[0].args.file_path === '/Users/me/Desktop/Todo.html' && /<!DOCTYPE/.test(rt2.calls[0].args.content) && rt3.calls.length === 0, JSON.stringify({ rt2, rt3 }));
         ol2.close(); }
       { const http = require('http'); let hits = []; let sawAuth = '';
         const ol = http.createServer((req, res) => { hits.push(req.url); sawAuth = req.headers.authorization || '';

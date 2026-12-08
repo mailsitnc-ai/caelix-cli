@@ -13,7 +13,8 @@ const CHAT = Object.freeze({ temperature: 0.25, repeat_penalty: 1.32, repeat_las
 const LONG = /\b(explain|explanation|why|how|describe|detail(ed|s)?|compare|difference|list|steps?|summari[sz]e|guide|teach)\b/i;
 const CHAT_STOPS = ['<|im_start|>', '<|im_end|>', '<|endoftext|>', '</think>', 'Goodbye!', 'Happy coding!', "Let me know if there's anything else", '\n\nSo, let me', '\n\nOkay, so', '\n\nFirst, I need to understand',
   'Goodbye again!', '\n\nHmm,', 'Best regards,', ' Okay, so', '\nOkay, so', ' Hmm,', '\nHmm,', '\n\nIs there anything', '\n\nLet me know',
-  ' So if ', '\n\nSo if ', ' So when ', '\n\nSo when ', 'I hope that helps', 'I hope this helps', '\n\nDoes that', '\n\nSo next time', 'Okay, let me', "\n\nI'm sorry", '\n\nFeel free']; // the muse often starts on the answer's own line
+  ' So if ', '\n\nSo if ', ' So when ', '\n\nSo when ', 'I hope that helps', 'I hope this helps', '\n\nDoes that', '\n\nSo next time', 'Okay, let me', "\n\nI'm sorry", '\n\nFeel free',
+  '\n\nThank you', '\n\nNo problem', '\n\nIs that okay', '\n\nIs that all right', '\n\nYou too!', "\n\nI'm glad I was able", '\n\nFeel free to ask']; // the muse often starts on the answer's own line
 
 // ---- hard stop for loops: where does the text start repeating itself? -1 = it does not ----
 function repeatCut(text, code) {
@@ -48,7 +49,9 @@ function safeLength(text) {
   return text.length;
 }
 // two short example turns: the model copies their length
-const GREETING = /^\s*(hi+|hey+|hello+|yo|sup|howdy|good (morning|evening|afternoon))( there| sol)?[\s!.,?]*$/i;
+const GREETING = /^\s*(hi+|hey+|hello+|yo|sup|howdy|dude|bro|good (morning|evening|afternoon))( there| sol)?[\s!.,?]*$/i;
+// a greeting gets a greeting back: the example is the length and tone wanted
+const GREETING_SHOTS = ['hey', 'yo'].flatMap((q) => [{ role: 'user', content: q }, { role: 'assistant', content: "Hey there! How's everything going?" }]);
 const SHORT_SHOTS = [{ role: 'user', content: 'hello' }, { role: 'assistant', content: 'Hello! What can I do for you?' }, { role: 'user', content: '7*6' }, { role: 'assistant', content: '42' }, { role: 'user', content: 'What is the largest planet?' }, { role: 'assistant', content: 'Jupiter.' }];
 const MAX_STEPS = 3; // tool calls per user request
 const MAX_REWRITE = 4500; // characters: the largest file that can be rewritten safely inside a 4096-token window
@@ -380,12 +383,18 @@ async function chat({ root, model, messages, tools, signal, onText, onThinking, 
   const small = await isSmall(ctx); // also learns the model's own stop words
   const asked = textOf(([...messages].reverse().find((m) => m.role === 'user') || {}).content);
   const stop = [...new Set([...(stops.get(model) || []), ...CHAT_STOPS])];
-  const plain = async (msgs) => ({ ...done(await request(ctx, { messages: toOllama(msgs), options: { ...CHAT, num_predict: GREETING.test(asked) ? 40 : LONG.test(asked) ? 384 : CHAT.num_predict, stop: GREETING.test(asked) ? [...stop, '\n', ' Do you', ' Let me', ' Is there'] : stop } }, onText || (() => {})), []), finish: 'stop' }); // hitting the length cap is the end of the answer, never a reason to continue
+  // a greeting's reply ends at its first question (or second sentence): whatever follows is the model talking to itself
+  const greetingEnd = (t) => { const q = /^[\s\S]*?\?/.exec(t); const two = /^[\s\S]*?[.!](?:\s+[\s\S]*?[.!?]|$)/.exec(t); return (q || two ? (q || two)[0] : t).trim(); };
+  const answer = async (body) => {
+    if (!GREETING.test(asked)) return request(ctx, body, onText || (() => {}));
+    const r = await request(ctx, body); r.text = greetingEnd(r.text); if (onText && r.text) onText(r.text); return r;
+  };
+  const plain = async (msgs) => ({ ...done(await answer({ messages: toOllama(msgs), options: { ...CHAT, ...(GREETING.test(asked) ? { repeat_penalty: 1.0 } : {}), num_predict: GREETING.test(asked) ? 40 : LONG.test(asked) ? 384 : CHAT.num_predict, stop: GREETING.test(asked) ? [...stop, '\n', ' Do you', ' Let me', ' Is there'] : stop } }), []), finish: 'stop' }); // hitting the length cap is the end of the answer, never a reason to continue
   if (!tools || !tools.length) return plain(history);
   if (!small) return nativeTools(ctx, history, tools, onText || (() => {}));
   const sys = history[0] && history[0].role === 'system' ? textOf(history[0].content) : '';
   const memory = sys.indexOf('\nSaved memories');
-  const talk = () => plain([{ role: 'system', content: 'You are Sol, a fast local AI assistant inside CAELIX. Answer the question directly and briefly, then stop.' + (memory >= 0 ? sys.slice(memory) : '') }, ...SHORT_SHOTS, ...history.filter((m) => m.role !== 'tool' && m.role !== 'system' && !m.tool_calls)]);
+  const talk = () => plain([{ role: 'system', content: 'You are Sol, a concise local AI assistant. Answer the user\'s message directly in 1–3 sentences and stop immediately. Never simulate the user\'s reply.' + (memory >= 0 ? sys.slice(memory) : '') }, ...(GREETING.test(asked) ? GREETING_SHOTS : SHORT_SHOTS), ...history.filter((m) => m.role !== 'tool' && m.role !== 'system' && !m.tool_calls)]);
   const real = (m) => m.role === 'user' && !textOf(m.content).startsWith('[CAELIX');
   let at = messages.length - 1; while (at >= 0 && !real(messages[at])) at--;
   const last = messages[messages.length - 1];

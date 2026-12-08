@@ -93,7 +93,7 @@ A provider is tested 25 models at a time; use `--limit n` or `--all` for more, a
 
 ## Providers
 
-Google Gemini, OpenRouter, NVIDIA NIM, Groq, CoArena, Kilo Gateway, OpenCode Zen, AxForge, Runcrate, Z.ai, FreeLLMAPI (a free self-hosted gateway, default `http://localhost:3001/v1`), Local (Ollama on this computer, no key: `caelix --model local/my-gemma-hybrid`), Numes, Abliteration AI, and OmniRoute (automatic routing with fallback). `caelix models` lists what is available.
+Google Gemini, OpenRouter, NVIDIA NIM, Groq, CoArena, Kilo Gateway, OpenCode Zen, AxForge, Runcrate, Z.ai, FreeLLMAPI (a free self-hosted gateway, default `http://localhost:3001/v1`), Local (Ollama on this computer, no key: `caelix --model local/sol`), Numes, Abliteration AI, and OmniRoute (automatic routing with fallback). `caelix models` lists what is available.
 
 ## Keys and data
 

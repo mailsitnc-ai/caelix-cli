@@ -44,7 +44,7 @@ async function keysCommand(host, args, interactive = process.stdin.isTTY) {
     const n = await input.select('API keys: pick a provider', list.map((p) => ({ label: p.name, hint: host.keys.has(p.id) ? host.keys.masked(p.id) : p.anonymous ? 'works without a key' : p.local ? 'no key needed' : 'no key' })), { filter: true });
     if (n < 0) return;
     id = list[n].id;
-    if (list[n].local) { process.stdout.write('  Local needs no key. Start it with: ollama serve, then: ollama run my-gemma-hybrid. Use it with: caelix --model local/my-gemma-hybrid (change the address with: caelix keys base local <url>)\n'); return; }
+    if (list[n].local) { process.stdout.write('  Local needs no key. Start it with: ollama serve, then: ollama run sol. Use it with: caelix --model local/sol (change the address with: caelix keys base local <url>)\n'); return; }
     const act = host.keys.has(id) ? await input.select(list[n].name, [{ label: 'Replace the key' }, { label: 'Remove the key' }]) : 0;
     if (act < 0) return;
     verb = act === 1 ? 'remove' : 'add';
@@ -52,7 +52,7 @@ async function keysCommand(host, args, interactive = process.stdin.isTTY) {
   if (!verb || verb === 'list') return listKeys(host);
   if (verb === 'add') {
     const p = need();
-    if (p.local) return say(c.dim('  Local needs no key. Start it with: ollama serve, then: ollama run my-gemma-hybrid. Use it with: caelix --model local/my-gemma-hybrid (change the address with: caelix keys base local <url>)'));
+    if (p.local) return say(c.dim('  Local needs no key. Start it with: ollama serve, then: ollama run sol. Use it with: caelix --model local/sol (change the address with: caelix keys base local <url>)'));
     if (url) throw new Error('Do not put the key on the command line (it would stay in your shell history). Run: caelix keys add ' + id);
     if (p.docs) say(c.dim('  Get a key at ' + p.docs));
     const value = interactive ? await input.ask(`Paste your ${p.name} key:`, { hidden: true }) : await readStdin();

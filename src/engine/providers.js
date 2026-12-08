@@ -2,7 +2,7 @@
 // Provider registry, model listing and streaming chat for CAELIX.
 // Every provider is spoken to through the OpenAI-style chat-completions wire format.
 
-const texttools = require('./texttools');
+const localagent = require('./localagent');
 
 const PROVIDERS = [
   { id: 'gemini', name: 'Google Gemini', base: 'https://generativelanguage.googleapis.com/v1beta/openai', keyHint: 'AIza…', docs: 'https://aistudio.google.com/apikey' },
@@ -16,7 +16,7 @@ const PROVIDERS = [
   { id: 'runcrate', name: 'Runcrate', base: 'https://api.runcrate.ai/v1', keyHint: 'key', docs: 'https://www.runcrate.ai/dashboard/api-keys', note: 'Free weekly allowance with a GitHub sign-in (account at least 30 days old). Only the free models are listed.' },
   { id: 'zai', name: 'Z.ai (GLM)', base: 'https://api.z.ai/api/paas/v4', editableBase: true, keyHint: 'id.secret', docs: 'https://z.ai/manage-apikey/apikey-list', note: 'Free models: GLM-4.7-Flash, GLM-4.5-Flash, GLM-4.6V-Flash. Use a key made at z.ai (not bigmodel.cn) with the base https://api.z.ai/api/paas/v4. A GLM Coding Plan key needs https://api.z.ai/api/coding/paas/v4 instead.' },
   { id: 'freellmapi', name: 'FreeLLMAPI', base: 'http://localhost:3001/v1', editableBase: true, keyHint: 'freellmapi-…', docs: 'https://github.com/tashfeenahmed/freellmapi', note: 'A free gateway you run yourself (github.com/tashfeenahmed/freellmapi). It pools the free tiers of many providers behind one address. Start it, copy the unified key from its Keys page, and keep the base http://localhost:3001/v1 (change it if you host it elsewhere). The model "auto" lets it pick; "auto:fast" and "auto:smart" also work.' },
-  { id: 'local', name: 'Local (My Gemma Hybrid)', local: true, base: 'http://localhost:11434/v1', editableBase: true, keyOptional: true, defaultModel: 'my-gemma-hybrid', keyHint: 'no key needed', docs: 'https://ollama.com', note: 'Runs on this computer through Ollama. No key, no internet: requests only go to localhost. Start it with: ollama serve, then: ollama run my-gemma-hybrid. Change the address if Ollama listens elsewhere on this computer.' },
+  { id: 'local', name: 'Local (Sol)', local: true, base: 'http://localhost:11434/v1', editableBase: true, keyOptional: true, defaultModel: 'sol', keyHint: 'no key needed', docs: 'https://ollama.com', note: 'Runs on this computer through Ollama. No key, no internet: requests only go to localhost. Start it with: ollama serve, then: ollama run sol. Change the address if Ollama listens elsewhere on this computer.' },
   { id: 'numes', name: 'Numes', base: 'https://api.numes.ai/api/v1', keyHint: 'key', docs: 'https://numes.ai/dashboard/keys' },
   { id: 'abliteration', name: 'Abliteration AI', base: 'https://api.abliteration.ai/v1', keyHint: 'key', docs: 'https://abliteration.ai' },
   { id: 'omniroute', name: 'OmniRoute', virtual: true, base: '', editableBase: true, keyOptional: true,
@@ -39,20 +39,11 @@ const modelCache = new Map(); // providerId -> {at, models}
 function baseOf(p, overrides) { return ((overrides && overrides[p.id]) || p.base || '').replace(/\/+$/, ''); }
 
 // ---- Local provider (Ollama on this computer). Requests never leave localhost. ----
-const LOCAL_MODEL = 'my-gemma-hybrid';
+const LOCAL_MODEL = 'sol';
 const isLoopback = (u) => { try { const h = new URL(u).hostname.replace(/^\[|\]$/g, '').toLowerCase(); return h === 'localhost' || h === '127.0.0.1' || h === '::1' || h.endsWith('.localhost'); } catch (_) { return false; } };
 const ollamaRoot = (base) => String(base || '').replace(/\/+$/, '').replace(/\/v1$/i, '');
 const localHelp = (root) => `Local model server not reachable at ${root || 'http://localhost:11434'}. Start it with "ollama serve", then run "ollama run ${LOCAL_MODEL}" once to load the model.`;
 // Quick health check + model discovery (GET /api/tags). Never throws.
-const toolCaps = new Map(); // model -> true/false: does Ollama say this model can call tools itself?
-async function localCanTools(base, model) {
-  if (toolCaps.has(model)) return toolCaps.get(model);
-  try {
-    const r = await fetch(ollamaRoot(base) + '/api/show', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ model }), signal: AbortSignal.timeout(2500) });
-    if (!r.ok) return true; const j = await r.json(); const ok = Array.isArray(j.capabilities) ? j.capabilities.includes('tools') : true;
-    toolCaps.set(model, ok); return ok;
-  } catch (_) { return true; }
-}
 async function localStatus(base, { timeout = 2500 } = {}) {
   const root = ollamaRoot(base || byId('local').base);
   if (!isLoopback(root)) return { online: false, root, models: [], hasDefault: false, error: 'The Local provider only talks to this computer. Use an address like http://localhost:11434.' };
@@ -121,41 +112,19 @@ async function listModels(providerId, key, overrides, { force } = {}) {
   return models;
 }
 
-// A local model that only talked when the request needed an action gets one more, constrained call: its answer must be JSON naming one tool and its arguments (or "none").
-async function forceToolCall({ p, key, base, model, userText, tools, signal }) {
-  try {
-    const body = texttools.forceBody(model, userText, tools); if (!body) return null;
-    const res = await fetch(base.replace(/\/+$/, '') + '/chat/completions', { method: 'POST', headers: headers(p, key), body: JSON.stringify(body), signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(90000)]) : AbortSignal.timeout(90000) });
-    if (!res.ok) return null;
-    const j = await res.json(); const raw = j.choices && j.choices[0] && j.choices[0].message && j.choices[0].message.content; if (!raw) return null;
-    const v = JSON.parse(raw); if (!v || !v.tool || v.tool === 'none') return null;
-    const def = (tools || []).map((t) => t.function).find((f) => f && f.name === v.tool); if (!def) return null;
-    const args = v.arguments && typeof v.arguments === 'object' ? v.arguments : {};
-    const req = (def.parameters && def.parameters.required) || []; if (req.some((k) => args[k] == null || (typeof args[k] === 'string' && !args[k].trim()))) return null;
-    return { name: v.tool, args };
-  } catch (_) { return null; }
-}
-
 // ---- streaming chat (OpenAI-compatible SSE) ----
 async function streamChat({ provider, key, base, model, messages, tools, signal, onText, onThinking, maxTokens, effort }) {
   const p = byId(provider);
   const url = (base || p.base).replace(/\/+$/, '') + '/chat/completions';
   if (p.local && !isLoopback(base || p.base)) throw new Error('The Local provider only talks to this computer, so it will not send anything to ' + (base || p.base) + '. Use an address like http://localhost:11434/v1.');
+  if (p.local) { const root = ollamaRoot(base || p.base); return localagent.chat({ root, model, messages, tools, signal, onText, onThinking, offline: localHelp(root) }); } // native Ollama API with its own checks
   const body = { model, messages, stream: true, stream_options: { include_usage: true } };
-  // Models without native tool support (like my-gemma-hybrid) are taught the tools in plain words and their tool blocks are read back
-  let textMode = false; const allTools = tools;
-  if (p.local && tools && tools.length && !(await localCanTools(base || p.base, model))) { textMode = true; body.messages = texttools.convert(messages, tools); body.temperature = 0.2; }
-  if (tools && tools.length && !textMode) { body.tools = tools; body.tool_choice = 'auto'; }
+  if (tools && tools.length) { body.tools = tools; body.tool_choice = 'auto'; }
   if (maxTokens) body.max_tokens = maxTokens; else if (provider === 'openrouter') body.max_tokens = 8192; // OpenRouter otherwise reserves the model's full output size and refuses with 402 when credits are low
   if (effort && provider === 'openrouter') body.reasoning = { effort };
   let res;
   for (let attempt = 0; ; attempt++) {
-    try { res = await fetch(url, { method: 'POST', headers: headers(p, key), body: JSON.stringify(body), signal }); }
-    catch (e) { if (p.local && e.name !== 'AbortError') { const le = new Error(localHelp(ollamaRoot(base || p.base))); le.status = 0; throw le; } throw e; }
-    if (p.local && res.status === 400 && body.tools) { // small local models often cannot call tools: answer in plain text instead of failing
-      const t4 = await res.clone().text().catch(() => ''); if (/tool/i.test(t4)) { delete body.tools; delete body.tool_choice; textMode = true; toolCaps.set(model, false); body.messages = texttools.convert(messages, allTools); body.temperature = 0.2; continue; }
-    }
-    if (p.local && res.status === 404) { const t4 = await res.text().catch(() => ''); const le = new Error(/not found/i.test(t4) ? `Model "${model}" is not installed in Ollama. Run "ollama run ${model}" (or pick another local model).` : `Local server: HTTP 404 ${t4.slice(0, 200)}`); le.status = 404; throw le; }
+    res = await fetch(url, { method: 'POST', headers: headers(p, key), body: JSON.stringify(body), signal });
     if (res.status === 402 && provider === 'openrouter' && attempt < 2) {
       const t402 = await res.text().catch(() => ''); const m = /afford (\d+)/.exec(t402); const can = m ? Number(m[1]) : 0;
       if (can >= 256) { body.max_tokens = Math.max(256, can - 64); continue; }
@@ -177,7 +146,6 @@ async function streamChat({ provider, key, base, model, messages, tools, signal,
   }
   const out = { text: '', toolCalls: [], finish: null, usage: null };
   const calls = [];
-  const raw0 = onText; if (textMode) { const f = texttools.streamFilter(raw0); onText = (t) => f.push(t); }
   const reader = res.body.getReader(); const dec = new TextDecoder(); let buf = '';
   try { for (;;) {
     const { done, value } = await reader.read();
@@ -206,32 +174,6 @@ async function streamChat({ provider, key, base, model, messages, tools, signal,
     }
   } } finally { reader.cancel().catch(() => {}); } // also closes the connection when a reply is cut off early
   out.toolCalls = calls.filter(Boolean).map((c, n) => ({ id: c.id || 'call_' + Date.now().toString(36) + n, name: c.name, args: c.args || '{}' }));
-  if (textMode) {
-    const r0 = texttools.parse(out.text, allTools);
-    const lastUser = [...messages].reverse().find((m) => m.role === 'user'); const uText = lastUser ? (typeof lastUser.content === 'string' ? lastUser.content : (lastUser.content || []).map((x) => x.text || '').join(' ')) : '';
-    const fresh = messages[messages.length - 1] && messages[messages.length - 1].role === 'user'; // right after a tool result the model is only continuing: no pasted-code rescue then
-    let r = fresh ? texttools.rescue(uText, r0.text, r0.calls, allTools, messages) : texttools.rescue('write', r0.text, r0.calls, allTools, messages);
-    const makesFile = r.calls.some((c) => ['Write', 'WriteDocument', 'Edit'].includes(c.name)) && /\b(write|create|make|build|generate|save|edit|code|script|program|app|page|pdf|document|report)\b/i.test(uText) && !/\b(install|uninstall|npm|pip|brew|git|disk|memory|process|port)\b/i.test(uText);
-    if (fresh && !r.dropped && !makesFile && texttools.ACTION.test(uText)) { // the request needs an action but the model only talked or called sloppily: ask for one tool call in a fixed JSON shape
-      const hasBash = (allTools || []).some((t) => t.function && t.function.name === 'Bash');
-      let forced = await forceToolCall({ p, key, base: base || p.base, model, userText: uText, tools: allTools, signal });
-      if ((!forced || /^Web/.test(forced.name)) && hasBash && /\b(disk|storage|space|memory|ram|cpu|battery|process|port|installed|running|my (computer|mac|laptop|machine)|folder|directory|files?)\b/i.test(uText) && !/\b(search the web|google|online|internet|news|price)\b/i.test(uText)) forced = (await forceToolCall({ p, key, base: base || p.base, model, userText: uText, tools: allTools.filter((t) => t.function.name === 'Bash'), signal })) || forced; // questions about this computer are commands, not web searches
-      if (forced) r = { calls: [forced], text: '' };
-    }
-    if (fresh && !r.calls.length && /\b(build|make|create|write|generate|develop|code)\b[\s\S]{0,60}\b(app|application|page|website|site|game|tool|tracker|calculator|script|program|landing|dashboard|component)\b/i.test(uText) && (allTools || []).some((t) => t.function && t.function.name === 'Write')) { // it only talked about building something: ask for the whole program in one block and save it
-      try {
-        const res2 = await fetch((base || p.base).replace(/\/+$/, '') + '/chat/completions', { method: 'POST', headers: headers(p, key), body: JSON.stringify({ model, stream: false, temperature: 0.2, messages: [{ role: 'system', content: 'Reply with the complete working code for the user\'s request inside ONE fenced code block that starts with a language tag. For a web page make ONE html file with the css inside <style> and the javascript inside <script>. No explanation before or after.' }, { role: 'user', content: uText }] }), signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(180000)]) : AbortSignal.timeout(180000) });
-        if (res2.ok) { const j2 = await res2.json(); const code = (j2.choices && j2.choices[0] && j2.choices[0].message && j2.choices[0].message.content) || ''; const r2 = texttools.rescue(uText, code, [], allTools, messages); if (r2.calls.length) r = { calls: r2.calls, text: '' }; }
-      } catch (_) { /* keep what the model said */ }
-    }
-    if ((r.dropped || (!fresh && !r.calls.length)) && !r.text.trim()) { // it repeated itself or called a tool for a plain question: answer in words instead
-      const plainMsgs = fresh ? messages : texttools.convert(messages, null, true).map((m) => ({ role: m.role, content: m.content }));
-      return streamChat({ provider, key, base, model, messages: plainMsgs, tools: null, signal, onText: raw0, onThinking, maxTokens, effort });
-    }
-    out.text = r.text;
-    out.toolCalls = r.calls.map((c, n) => ({ id: 'call_' + Date.now().toString(36) + n, name: c.name, args: JSON.stringify(c.args) }));
-    if (out.toolCalls.length) out.finish = 'tool_calls';
-  }
   return out;
 }
 

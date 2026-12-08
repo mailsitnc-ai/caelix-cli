@@ -9,7 +9,9 @@ const PAGE_BREAK = '<!-- pagebreak -->';
 // strict calls (commands, rewriting a file) copy paths and code exactly, so no repeat penalty; chat is kept short and stops before it starts musing
 const STRICT = Object.freeze({ temperature: 0.1, repeat_penalty: 1.0 });
 const CHAT = Object.freeze({ temperature: 0.25, repeat_penalty: 1.22, num_predict: 384 });
-const CHAT_STOPS = ['\n\nOkay, so', '\n\nHmm,', 'Best regards,', ' Okay, so', '\nOkay, so', ' Hmm,', '\nHmm,', '\n\nIs there anything', '\n\nLet me know']; // the muse often starts on the answer's own line
+const CHAT_STOPS = ['<|im_start|>', '<|im_end|>', '<|endoftext|>', '</think>', 'Goodbye!', 'Goodbye again!', '\n\nSo, let me', '\n\nOkay, so', '\n\nFirst, I need to understand',
+  '\n\nHmm,', 'Best regards,', ' Okay, so', '\nOkay, so', ' Hmm,', '\nHmm,', '\n\nIs there anything', '\n\nLet me know',
+  ' So if ', '\n\nSo if ', ' So when ', '\n\nSo when ', 'I hope that helps', 'I hope this helps', '\n\nDoes that', '\n\nSo next time']; // the muse often starts on the answer's own line
 // two short example turns: the model copies their length
 const SHORT_SHOTS = [{ role: 'user', content: '7*6' }, { role: 'assistant', content: '42' }, { role: 'user', content: 'What is the largest planet?' }, { role: 'assistant', content: 'Jupiter.' }];
 const MAX_STEPS = 3; // tool calls per user request
@@ -331,8 +333,8 @@ async function chat({ root, model, messages, tools, signal, onText, onThinking, 
   const ctx = { root, model, signal, onThinking, offline };
   const history = trim(messages);
   const small = await isSmall(ctx); // also learns the model's own stop words
-  const options = { ...CHAT, stop: [...(stops.get(model) || []), ...CHAT_STOPS] };
-  const plain = async (msgs) => done(await request(ctx, { messages: toOllama(msgs), options }, onText || (() => {})), []);
+  const options = { ...CHAT, stop: [...new Set([...(stops.get(model) || []), ...CHAT_STOPS])] };
+  const plain = async (msgs) => ({ ...done(await request(ctx, { messages: toOllama(msgs), options }, onText || (() => {})), []), finish: 'stop' }); // hitting the length cap is the end of the answer, never a reason to continue
   if (!tools || !tools.length) return plain(history);
   if (!small) return nativeTools(ctx, history, tools, onText || (() => {}));
   const sys = history[0] && history[0].role === 'system' ? textOf(history[0].content) : '';

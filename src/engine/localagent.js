@@ -6,6 +6,14 @@ const os = require('os');
 
 const OPTIONS = Object.freeze({ temperature: 0.25, repeat_penalty: 1.28, repeat_last_n: 128, num_ctx: 4096, num_predict: 2048 });
 const PAGE_BREAK = '<!-- pagebreak -->';
+// strict calls (commands, rewriting a file) copy paths and code exactly, so no repeat penalty; chat is kept short and stops before it starts musing
+const STRICT = Object.freeze({ temperature: 0.1, repeat_penalty: 1.0 });
+const CHAT = Object.freeze({ temperature: 0.25, repeat_penalty: 1.22, num_predict: 384 });
+const CHAT_STOPS = ['\n\nOkay, so', '\n\nHmm,', 'Best regards,', ' Okay, so', '\nOkay, so', ' Hmm,', '\nHmm,', '\n\nIs there anything', '\n\nLet me know']; // the muse often starts on the answer's own line
+// two short example turns: the model copies their length
+const SHORT_SHOTS = [{ role: 'user', content: '7*6' }, { role: 'assistant', content: '42' }, { role: 'user', content: 'What is the largest planet?' }, { role: 'assistant', content: 'Jupiter.' }];
+const MAX_STEPS = 3; // tool calls per user request
+const MAX_REWRITE = 4500; // characters: the largest file that can be rewritten safely inside a 4096-token window
 const MAX_HISTORY = 6500; // characters: leaves room for the reply inside a 4096-token window
 const ACTION_TOOLS = ['Bash', 'Read', 'Glob', 'Grep', 'WebSearch', 'WebFetch'];
 const CORE = [...ACTION_TOOLS, 'Write', 'Edit', 'WriteDocument'];
@@ -201,7 +209,7 @@ async function makeAction(ctx, u, tools, cwd) {
   const messages = actionMessages(fns, u, cwd);
   const format = actionSchema(fns);
   for (let attempt = 0; attempt < 2; attempt++) {
-    const r = await request(ctx, { messages, format, options: { repeat_penalty: 1 } }); // a command repeats words on purpose (paths, names); penalising that made the model invent other commands
+    const r = await request(ctx, { messages, format, options: STRICT });
     const v = parseJson(stripFence(r.text));
     const call = v && { name: v.tool, args: v.arguments };
     const problem = !v ? 'it was not valid JSON' : validate(call, tools);
@@ -230,39 +238,138 @@ async function nativeTools(ctx, history, tools, onText) {
   }
 }
 
-const sizes = new Map();
+const sizes = new Map(); const stops = new Map();
 async function isSmall(ctx) { // small or tool-less models get the guided path
   if (sizes.has(ctx.model)) return sizes.get(ctx.model);
   try {
     const r = await fetch(ctx.root + '/api/show', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ model: ctx.model }), signal: AbortSignal.timeout(2500) });
     const j = await r.json(); const m = /([\d.]+)\s*([BM])/i.exec((j.details && j.details.parameter_size) || ''); const billions = m ? Number(m[1]) / (m[2].toUpperCase() === 'M' ? 1000 : 1) : 0;
     const small = (Array.isArray(j.capabilities) && !j.capabilities.includes('tools')) || (billions > 0 && billions <= 2) || /^sol(:|$)/.test(ctx.model);
+    stops.set(ctx.model, [...String(j.parameters || '').matchAll(/^stop\s+"(.*)"\s*$/gm)].map((x) => x[1])); // sending stop replaces the model's own, so keep them
     sizes.set(ctx.model, small); return small;
   } catch (_) { return true; }
+}
+
+// ---- up to three steps for one request, planned from the user's words (a small model cannot be trusted to plan) ----
+const ANY_FILE = /((?:~|\/)?[\w./-]*[\w-]+\.(?:py|js|mjs|ts|jsx|tsx|html?|css|json|sh|c|cpp|h|java|go|rs|rb|php|swift|kt|sql|md|txt|csv|ya?ml|toml|ini))\b/i;
+const EDIT = /\b(fix|edit|change|update|modify|correct|refactor|replace|improve|debug)\b|\badd\b[\s\S]*\b(to|in|into)\b|\bremove\b[\s\S]*\bfrom\b/i;
+const READ = /\b(read|open|show|cat|view|look at|check|summari[sz]e|explain)\b/i;
+const RUN = /\b(run|execute|test|launch|open)\s+(it|that|this|the (file|script|program|page))\b/i;
+const SPLIT = /\s*(?:,?\s*\b(?:and then|then|after that|afterwards)\b|;)\s*/i;
+function fileIn(text) {
+  const m = ANY_FILE.exec(String(text || '')); if (!m) return '';
+  let f = m[1]; if (f.startsWith('~')) return os.homedir() + f.slice(1);
+  const dir = /\b(?:on|in|from) (?:my |the )?(desktop|downloads|documents)\b/i.exec(text);
+  return dir && !f.includes('/') ? `${os.homedir()}/${dir[1][0].toUpperCase()}${dir[1].slice(1).toLowerCase()}/${f}` : f;
+}
+function plan(u, tools, earlier) {
+  const has = (n) => fnsOf(tools).some((f) => f.name === n);
+  const clauses = String(u).split(SPLIT).map((c) => c.trim()).filter(Boolean);
+  let file = fileIn(u); if (!file && /\b(this|that|the|same) (file|script)\b/i.test(u)) file = fileIn(earlier);
+  const steps = [];
+  if (file && has('Read') && has('Write') && EDIT.test(u) && !/\b(delete|remove|rename|move|copy) (the )?file\b/i.test(u)) {
+    steps.push({ kind: 'read', file }, { kind: 'edit', file, text: u });
+    const at = clauses.findIndex((c) => EDIT.test(c));
+    for (const c of clauses.slice(at + 1)) { if (RUN.test(c)) steps.push({ kind: 'run', file }); else if (intent(c, tools) === 'action') steps.push({ kind: 'action', text: c }); }
+    return steps.slice(0, MAX_STEPS);
+  }
+  for (const c of clauses) {
+    const f = fileIn(c) || file;
+    if (RUN.test(c) && has('Bash')) steps.push({ kind: 'run', file: f });
+    else if (f && has('Read') && READ.test(c) && !MAKE.test(c)) steps.push({ kind: 'read', file: f });
+    else { const kind = intent(c, tools); if (kind !== 'chat') steps.push({ kind, text: c }); }
+  }
+  return steps.slice(0, MAX_STEPS);
+}
+const unnumber = (out) => String(out).split('\n').map((l) => l.replace(/^ *\d+\t/, '')).join('\n');
+async function makeEdit(ctx, step, shown, tools) {
+  if (/\[PARTIAL view|…$/m.test(shown) || unnumber(shown).length > MAX_REWRITE) return { text: `I read ${step.file}, but it is too large for the local model to rewrite safely, so I did not change it. Use a larger model for this file.` };
+  const before = shown === '(empty file)' ? '' : unnumber(shown);
+  const sys = 'You edit a file. Make only the change the user asks for and keep everything else exactly as it is. Reply with the complete new file inside ONE fenced code block. No explanation.';
+  let ask = `Task: ${step.text}\nFile ${step.file}:\n\`\`\`\n${before}\n\`\`\``;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const r = await request(ctx, { messages: [{ role: 'system', content: sys }, { role: 'user', content: ask }], options: STRICT });
+    const m = /```[\w+-]*[ \t]*\n([\s\S]*?)```/.exec(r.text);
+    const next = m ? m[1].replace(/\s+$/, '') + (before.endsWith('\n') ? '\n' : '') : '';
+    const shrunk = next.length < before.length * 0.6 && !/\b(remove|delete|shorten|simplify)\b/i.test(step.text);
+    const problem = !next.trim() ? 'there was no complete file in a code block' : next.trim() === before.trim() ? 'nothing was changed' : shrunk ? 'parts of the file are missing' : '';
+    if (!problem) { const call = { name: 'Write', args: { file_path: step.file, content: next } }; if (!validate(call, tools)) return done(r, [call], ''); }
+    ask += `\n\nYour last answer was rejected: ${problem}. Send the whole corrected file.`;
+  }
+  return { text: `I read ${step.file} but could not produce a safe edit, so the file is unchanged.` };
+}
+function runCall(file) {
+  const q = `'${String(file).replace(/'/g, `'\\''`)}'`; const ext = String(file).split('.').pop().toLowerCase();
+  const command = ext === 'py' ? `python3 ${q}` : /^m?js$/.test(ext) ? `node ${q}` : ext === 'sh' ? `sh ${q}` : /^html?$/.test(ext) ? `open ${q}` : '';
+  return command ? { name: 'Bash', args: { command } } : null;
+}
+// the tool calls already made for this request, with their results
+function stepsDone(messages, from) {
+  const out = []; const byId = new Map();
+  for (const m of messages.slice(from + 1)) {
+    for (const c of m.tool_calls || []) { const e = { name: c.function.name, args: parseJson(c.function.arguments) || {}, result: '' }; byId.set(c.id, e); out.push(e); }
+    if (m.role === 'tool' && byId.has(m.tool_call_id)) byId.get(m.tool_call_id).result = textOf(m.content);
+  }
+  return out;
+}
+const failed = (r) => /^(Error|Exit code|Permission|Blocked|The user denied|Cancelled)/.test(r);
+
+// What was done, written from the real results: a small model's own summary claimed steps that never ran
+function factReport(made) {
+  const clip = (t) => '```\n' + (String(t).length > 1500 ? String(t).slice(0, 1500) + '\n…' : String(t)) + '\n```';
+  return made.map((d) => {
+    const first = d.result.split('\n')[0];
+    if (failed(d.result)) return `The ${d.name} step failed:\n${clip(d.result)}`;
+    if (d.name === 'Bash') return `Ran \`${d.args.command}\`:\n${clip(d.result || '(no output)')}`;
+    if (d.name === 'Read') return made.length > 1 ? `Read ${d.args.file_path}.` : `${d.args.file_path}:\n${clip(unnumber(d.result))}`;
+    return first + (/[.!?)]$/.test(first) ? '' : '.');
+  }).join('\n\n');
 }
 
 // Same shape of result as the cloud providers: { text, toolCalls, finish, usage }
 async function chat({ root, model, messages, tools, signal, onText, onThinking, offline }) {
   const ctx = { root, model, signal, onThinking, offline };
   const history = trim(messages);
-  const plain = async (msgs) => done(await request(ctx, { messages: toOllama(msgs) }, onText || (() => {})), []);
+  const small = await isSmall(ctx); // also learns the model's own stop words
+  const options = { ...CHAT, stop: [...(stops.get(model) || []), ...CHAT_STOPS] };
+  const plain = async (msgs) => done(await request(ctx, { messages: toOllama(msgs), options }, onText || (() => {})), []);
   if (!tools || !tools.length) return plain(history);
-  if (!(await isSmall(ctx))) return nativeTools(ctx, history, tools, onText || (() => {}));
+  if (!small) return nativeTools(ctx, history, tools, onText || (() => {}));
+  const sys = history[0] && history[0].role === 'system' ? textOf(history[0].content) : '';
+  const memory = sys.indexOf('\nSaved memories');
+  const talk = () => plain([{ role: 'system', content: 'You are Sol, a fast local AI assistant inside CAELIX. Answer the question directly and briefly, then stop.' + (memory >= 0 ? sys.slice(memory) : '') }, ...SHORT_SHOTS, ...history.filter((m) => m.role !== 'tool' && m.role !== 'system' && !m.tool_calls)]);
+  const real = (m) => m.role === 'user' && !textOf(m.content).startsWith('[CAELIX');
+  let at = messages.length - 1; while (at >= 0 && !real(messages[at])) at--;
   const last = messages[messages.length - 1];
-  const sys = history[0] && history[0].role === 'system' ? history[0] : { role: 'system', content: shortSystem('') };
-  if (!last || last.role !== 'user') { // a tool just ran: report it, one atomic call per request
-    const results = []; for (let i = messages.length - 1; i >= 0 && messages[i].role === 'tool'; i--) results.unshift(textOf(messages[i].content).slice(0, 2500));
-    const asked = [...messages].reverse().find((m) => m.role === 'user');
-    return plain([{ role: 'system', content: 'You report what a tool did. Answer the user in one to four short sentences using only the result shown. If it is an error, say so. Do not write code or JSON.' }, { role: 'user', content: `The user asked: ${textOf(asked && asked.content).slice(0, 600)}\nThe real result:\n${results.join('\n')}` }]);
-  }
-  const u = textOf(last.content).split('\n\n[CAELIX note')[0];
+  if (at < 0 || (last.role === 'user' && !real(last))) return talk();
+  const u = textOf(messages[at].content).split('\n\n[CAELIX note')[0];
+  const made = stepsDone(messages, at);
+  const earlier = messages.slice(0, at).filter((m) => m.role !== 'system').reverse().map((m) => textOf(m.content) + ' ' + JSON.stringify(m.tool_calls || '')).join(' ');
+  const steps = plan(u, tools, earlier);
+  const summarise = () => plain([{ role: 'system', content: 'You report what was done. Answer in one to four short sentences using only the results shown. If something failed, say so. Do not write code or JSON.' }, { role: 'user', content: `The user asked: ${u.slice(0, 600)}\n` + made.map((d, n) => `Step ${n + 1}, ${d.name} ${String(d.args.file_path || d.args.command || d.args.query || d.args.filename || '').slice(0, 200)}\nResult: ${d.result.slice(0, made.length > 1 ? 600 : 2500)}`).join('\n') }]);
+  // the model only words the answer when there is something to digest (web results, or "summarise / explain this file")
+  const report = () => {
+    const tail = made[made.length - 1];
+    if (!failed(tail.result) && (/^Web/.test(tail.name) || (tail.name === 'Read' && /\b(summari[sz]e|explain|what|why|how|tell me)\b/i.test(u)))) return summarise();
+    const text = factReport(made); if (onText) onText(text); return done({ usage: null, finish: 'stop' }, [], text);
+  };
+  if (made.length && (made.length >= Math.min(steps.length, MAX_STEPS) || failed(made[made.length - 1].result))) return report();
+  const step = steps[made.length];
+  if (!step) return made.length ? report() : talk();
+  const prev = made[made.length - 1];
   const cwd = (/^Working directory: (.*)$/m.exec(textOf(messages[0] && messages[0].content)) || [])[1];
-  const kind = intent(u, tools);
-  const result = kind === 'document' ? await makeDocument(ctx, u) : kind === 'code' ? await makeCode(ctx, u, tools) : kind === 'action' ? await makeAction(ctx, u, tools, cwd) : null;
-  if (result) { if (result.text && onText) onText(result.text); return result; }
-  const memory = textOf(sys.content).indexOf('\nSaved memories');
-  const talk = history.filter((m) => m.role !== 'tool' && m.role !== 'system' && !m.tool_calls);
-  return plain([{ role: 'system', content: 'You are Sol, a fast local AI assistant inside CAELIX. Answer the question directly and briefly.' + (memory >= 0 ? textOf(sys.content).slice(memory) : '') }, ...talk]);
+  const words = step.text && prev && /\b(it|that|those|them|result)\b/i.test(step.text) ? `${step.text}\nResult of the previous step: ${prev.result.slice(0, 400)}` : step.text;
+  let result = null;
+  if (step.kind === 'read') result = done({ usage: null, finish: 'stop' }, [{ name: 'Read', args: { file_path: step.file } }], '');
+  else if (step.kind === 'edit') result = await makeEdit(ctx, step, prev ? prev.result : '', tools);
+  else if (step.kind === 'run') { const written = [...made].reverse().find((d) => d.args.file_path); const call = runCall(step.file || (written && written.args.file_path) || ''); result = call ? done({ usage: null, finish: 'stop' }, [call], '') : null; }
+  else if (step.kind === 'document') result = await makeDocument(ctx, words);
+  else if (step.kind === 'code') result = await makeCode(ctx, words, tools);
+  else if (step.kind === 'action') result = await makeAction(ctx, words, tools, cwd);
+  if (!result) return made.length ? report() : talk();
+  if (!result.toolCalls) result = done({ usage: null, finish: 'stop' }, [], result.text); // a step that explains why it did nothing
+  if (result.text && onText) onText(result.text);
+  return result;
 }
 
-module.exports = { chat, validate, intent, codeFile, pageCount, trim, OPTIONS, PAGE_BREAK };
+module.exports = { chat, plan, validate, intent, codeFile, pageCount, trim, OPTIONS, PAGE_BREAK };

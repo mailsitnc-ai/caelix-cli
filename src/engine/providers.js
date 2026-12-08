@@ -112,6 +112,16 @@ async function listModels(providerId, key, overrides, { force } = {}) {
   return models;
 }
 
+// "Update": unload the model from Ollama and load it again, so a model rebuilt with "ollama create" is the one in memory. Changes no files.
+async function localReload(base, model = LOCAL_MODEL) {
+  const st = await localStatus(base); if (!st.online) throw new Error(st.error);
+  if (!st.models.some((m) => m.id === model)) throw new Error(`"${model}" is not installed in Ollama. Run "ollama run ${model}" first.`);
+  const call = async (body) => { const r = await fetch(st.root + '/api/generate', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ model, stream: false, ...body }), signal: AbortSignal.timeout(120000) }); if (!r.ok) throw new Error(`Ollama answered HTTP ${r.status}: ${(await r.text()).slice(0, 200)}`); await r.text(); };
+  await call({ keep_alive: 0 }); await call({});
+  localagent.forget(model); modelCache.delete('local');
+  return { model, models: st.models.map((m) => m.id) };
+}
+
 // ---- streaming chat (OpenAI-compatible SSE) ----
 async function streamChat({ provider, key, base, model, messages, tools, signal, onText, onThinking, maxTokens, effort }) {
   const p = byId(provider);
@@ -276,4 +286,4 @@ function routeCandidates(objective, byProvider) {
   return list.sort((a, b) => b.s - a.s);
 }
 
-module.exports = { localStatus, isLoopback, LOCAL_MODEL, isClaudeArchived, setArchiveFile, getArchive, isArchived, unarchive, probeModels, setHealthFile, isBenched, bench, markFailed, markOk, sticky, PROVIDERS, OMNI_MODELS, byId, baseOf, listModels, streamChat, routeCandidates, usableWithoutKey };
+module.exports = { localReload, localStatus, isLoopback, LOCAL_MODEL, isClaudeArchived, setArchiveFile, getArchive, isArchived, unarchive, probeModels, setHealthFile, isBenched, bench, markFailed, markOk, sticky, PROVIDERS, OMNI_MODELS, byId, baseOf, listModels, streamChat, routeCandidates, usableWithoutKey };

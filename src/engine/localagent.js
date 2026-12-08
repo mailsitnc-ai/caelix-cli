@@ -6,14 +6,50 @@ const os = require('os');
 
 const OPTIONS = Object.freeze({ temperature: 0.25, repeat_penalty: 1.28, repeat_last_n: 128, num_ctx: 4096, num_predict: 2048 });
 const PAGE_BREAK = '<!-- pagebreak -->';
-// strict calls (commands, rewriting a file) copy paths and code exactly, so no repeat penalty; chat is kept short and stops before it starts musing
-const STRICT = Object.freeze({ temperature: 0.1, repeat_penalty: 1.0 });
-const CHAT = Object.freeze({ temperature: 0.25, repeat_penalty: 1.22, num_predict: 384 });
-const CHAT_STOPS = ['<|im_start|>', '<|im_end|>', '<|endoftext|>', '</think>', 'Goodbye!', 'Goodbye again!', '\n\nSo, let me', '\n\nOkay, so', '\n\nFirst, I need to understand',
-  '\n\nHmm,', 'Best regards,', ' Okay, so', '\nOkay, so', ' Hmm,', '\nHmm,', '\n\nIs there anything', '\n\nLet me know',
-  ' So if ', '\n\nSo if ', ' So when ', '\n\nSo when ', 'I hope that helps', 'I hope this helps', '\n\nDoes that', '\n\nSo next time']; // the muse often starts on the answer's own line
+// Every request sends its own sampling, by what it is for, so no chat (old or new) ever runs on looping defaults.
+const STRICT = Object.freeze({ temperature: 0.15, repeat_penalty: 1.0 }); // commands, JSON, rewriting a file: paths and code are copied exactly
+const CODE = Object.freeze({ temperature: 0.15, repeat_penalty: 1.05, repeat_last_n: 64, num_predict: 2048 });
+const CHAT = Object.freeze({ temperature: 0.25, repeat_penalty: 1.32, repeat_last_n: 128, num_predict: 180 });
+const LONG = /\b(explain|explanation|why|how|describe|detail(ed|s)?|compare|difference|list|steps?|summari[sz]e|guide|teach)\b/i;
+const CHAT_STOPS = ['<|im_start|>', '<|im_end|>', '<|endoftext|>', '</think>', 'Goodbye!', 'Happy coding!', "Let me know if there's anything else", '\n\nSo, let me', '\n\nOkay, so', '\n\nFirst, I need to understand',
+  'Goodbye again!', '\n\nHmm,', 'Best regards,', ' Okay, so', '\nOkay, so', ' Hmm,', '\nHmm,', '\n\nIs there anything', '\n\nLet me know',
+  ' So if ', '\n\nSo if ', ' So when ', '\n\nSo when ', 'I hope that helps', 'I hope this helps', '\n\nDoes that', '\n\nSo next time', 'Okay, let me', "\n\nI'm sorry", '\n\nFeel free']; // the muse often starts on the answer's own line
+
+// ---- hard stop for loops: where does the text start repeating itself? -1 = it does not ----
+function repeatCut(text, code) {
+  const cuts = [];
+  const lines = []; let at = 0; for (const l of String(text).split('\n')) { lines.push({ l, at, end: at + l.length }); at += l.length + 1; }
+  const full = lines.slice(0, -1); // the last line may still be arriving
+  let run = 1;
+  for (let i = 1; i < full.length; i++) { // three identical lines in a row
+    run = full[i].l.trim().length > 3 && full[i].l === full[i - 1].l ? run + 1 : 1;
+    if (run >= 3) { cuts.push(full[i - 2].end); break; }
+  }
+  const paras = []; const re = /[^\n](?:[^\n]|\n(?![ \t]*\n))*/g; let m;
+  while ((m = re.exec(text))) paras.push({ t: m[0].trim(), at: m.index, end: m.index + m[0].length });
+  const seen = new Set(); // a paragraph said again (in code only back to back, since blocks can legitimately recur)
+  for (let i = 0; i < paras.length; i++) {
+    const p = paras[i]; const closed = /^[^\n]*\n[ \t]*\n/.test(text.slice(p.end)) || /[.!?]["')]?$/.test(p.t);
+    if (p.t.length < (code ? 60 : 30) || !closed) continue;
+    if (code ? i && paras[i - 1].t === p.t : seen.has(p.t)) { cuts.push(p.at); break; }
+    seen.add(p.t);
+  }
+  if (!code) { const s = /([^.!?\n]{15,}[.!?])(?:[ \t]*\1){1,}/.exec(text); if (s) cuts.push(s.index + s[1].length); } // one sentence over and over
+  return cuts.length ? Math.min(...cuts) : -1;
+}
+// while streaming, hold back a line or paragraph that so far looks like one already said
+function safeLength(text) {
+  const parts = text.split('\n'); const partial = parts[parts.length - 1]; const j = parts.length - 2; let k = j;
+  while (k > 0 && parts[k] === parts[k - 1] && parts[k].trim().length > 3) k--;
+  if (k < j && (!partial || parts[j].startsWith(partial))) return parts.slice(0, k + 1).join('\n').length; // a line is being repeated: keep only its first copy for now
+  const start = Math.max(text.lastIndexOf('\n') + 1, 0); const line = text.slice(start);
+  if (line && text.slice(0, start).includes(line)) return start;
+  const para = text.lastIndexOf('\n\n'); if (para >= 0) { const tail = text.slice(para + 2); if (tail && text.slice(0, para).includes(tail)) return para + 2; }
+  return text.length;
+}
 // two short example turns: the model copies their length
-const SHORT_SHOTS = [{ role: 'user', content: '7*6' }, { role: 'assistant', content: '42' }, { role: 'user', content: 'What is the largest planet?' }, { role: 'assistant', content: 'Jupiter.' }];
+const GREETING = /^\s*(hi+|hey+|hello+|yo|sup|howdy|good (morning|evening|afternoon))( there| sol)?[\s!.,?]*$/i;
+const SHORT_SHOTS = [{ role: 'user', content: 'hello' }, { role: 'assistant', content: 'Hello! What can I do for you?' }, { role: 'user', content: '7*6' }, { role: 'assistant', content: '42' }, { role: 'user', content: 'What is the largest planet?' }, { role: 'assistant', content: 'Jupiter.' }];
 const MAX_STEPS = 3; // tool calls per user request
 const MAX_REWRITE = 4500; // characters: the largest file that can be rewritten safely inside a 4096-token window
 const MAX_HISTORY = 6500; // characters: leaves room for the reply inside a 4096-token window
@@ -76,34 +112,41 @@ function toOllama(messages) {
 }
 
 // ---- one request to Ollama ----
-async function request(ctx, body, onText) {
+async function request(ctx, body, onText, code) {
   let res;
-  try { res = await fetch(ctx.root + '/api/chat', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ model: ctx.model, stream: !!onText, ...body, options: { ...OPTIONS, ...body.options } }), signal: ctx.signal }); }
+  try { res = await fetch(ctx.root + '/api/chat', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ model: ctx.model, stream: true, ...body, options: { ...OPTIONS, ...body.options } }), signal: ctx.signal }); }
   catch (e) { if (e.name === 'AbortError') throw e; const le = new Error(ctx.offline); le.status = 0; throw le; }
   if (!res.ok) {
     const t = (await res.text().catch(() => '')).slice(0, 300);
     const e = new Error(res.status === 404 && /not found/i.test(t) ? `Model "${ctx.model}" is not installed in Ollama. Run "ollama run ${ctx.model}" (or pick another local model).` : `Local server: HTTP ${res.status} ${t}`); e.status = res.status; throw e;
   }
   const out = { text: '', raw: [], finish: 'stop', usage: null };
+  let sent = 0; let looped = false;
+  const flush = (upto) => { if (onText && upto > sent) { onText(out.text.slice(sent, upto)); sent = upto; } };
   const take = (j) => {
     if (j.error) throw new Error('Local server: ' + j.error);
     const m = j.message || {};
     if (m.thinking && ctx.onThinking) ctx.onThinking(m.thinking);
-    if (m.content) { out.text += m.content; if (onText) onText(m.content); }
+    if (m.content && !looped) {
+      out.text += m.content;
+      const cut = repeatCut(out.text, code);
+      if (cut >= 0) { looped = true; out.text = out.text.slice(0, cut).replace(/\s+$/, ''); out.finish = 'stop'; } else flush(safeLength(out.text));
+    }
     for (const c of m.tool_calls || []) out.raw.push(c.function || c);
-    if (j.done_reason) out.finish = j.done_reason;
+    if (j.done_reason && !looped) out.finish = j.done_reason;
     if (j.prompt_eval_count != null || j.eval_count != null) out.usage = { in: j.prompt_eval_count || 0, out: j.eval_count || 0 };
   };
-  if (!onText) { take(await res.json()); return out; }
   const reader = res.body.getReader(); const dec = new TextDecoder(); let buf = '';
   try {
-    for (;;) {
+    for (; !looped;) { // leaving early cancels the stream, which stops the model
       const { done, value } = await reader.read(); if (done) break;
       buf += dec.decode(value, { stream: true }); let i;
       while ((i = buf.indexOf('\n')) >= 0) { const line = buf.slice(0, i).trim(); buf = buf.slice(i + 1); const j = line && parseJson(line); if (j) take(j); }
     }
     const j = buf.trim() && parseJson(buf.trim()); if (j) take(j);
   } finally { reader.cancel().catch(() => {}); }
+  if (!looped) { const cut = repeatCut(out.text + '\n', code); if (cut >= 0) out.text = out.text.slice(0, cut).replace(/\s+$/, ''); }
+  flush(out.text.length);
   return out;
 }
 
@@ -174,7 +217,7 @@ async function makeCode(ctx, u, tools) {
   const sys = 'Reply with the complete, working code for the request inside ONE fenced code block with a language tag. For a web page make ONE html file with the css in <style> and the javascript in <script>. No explanation.';
   let ask = u;
   for (let attempt = 0; attempt < 2; attempt++) {
-    const r = await request(ctx, { messages: [{ role: 'system', content: sys }, { role: 'user', content: ask }] });
+    const r = await request(ctx, { messages: [{ role: 'system', content: sys }, { role: 'user', content: ask }], options: CODE }, null, true);
     const call = codeFile(u, r.text);
     if (call && !validate(call, tools)) return done(r, [call], '');
     ask = u + '\nYour last answer had no usable code block. Send only the code, in one fenced block.';
@@ -211,7 +254,7 @@ async function makeAction(ctx, u, tools, cwd) {
   const messages = actionMessages(fns, u, cwd);
   const format = actionSchema(fns);
   for (let attempt = 0; attempt < 2; attempt++) {
-    const r = await request(ctx, { messages, format, options: STRICT });
+    const r = await request(ctx, { messages, format, options: STRICT }, null, true);
     const v = parseJson(stripFence(r.text));
     const call = v && { name: v.tool, args: v.arguments };
     const problem = !v ? 'it was not valid JSON' : validate(call, tools);
@@ -226,7 +269,7 @@ async function nativeTools(ctx, history, tools, onText) {
   const slim = fnsOf(tools).filter((f) => CORE.includes(f.name)).map((f) => ({ type: 'function', function: { name: f.name, description: String(f.description || '').split('. ')[0].slice(0, 120), parameters: f.parameters } }));
   const messages = toOllama(history);
   for (let attempt = 0; ; attempt++) {
-    const r = await request(ctx, { messages, tools: slim }, onText);
+    const r = await request(ctx, { messages, tools: slim, options: STRICT }, onText, true);
     let calls = r.raw.map((c) => ({ name: c.name, args: typeof c.arguments === 'string' ? parseJson(c.arguments) : c.arguments }));
     let broken = '';
     if (!calls.length) { // a tool call typed out as text
@@ -290,7 +333,7 @@ async function makeEdit(ctx, step, shown, tools) {
   const sys = 'You edit a file. Make only the change the user asks for and keep everything else exactly as it is. Reply with the complete new file inside ONE fenced code block. No explanation.';
   let ask = `Task: ${step.text}\nFile ${step.file}:\n\`\`\`\n${before}\n\`\`\``;
   for (let attempt = 0; attempt < 2; attempt++) {
-    const r = await request(ctx, { messages: [{ role: 'system', content: sys }, { role: 'user', content: ask }], options: STRICT });
+    const r = await request(ctx, { messages: [{ role: 'system', content: sys }, { role: 'user', content: ask }], options: STRICT }, null, true);
     const m = /```[\w+-]*[ \t]*\n([\s\S]*?)```/.exec(r.text);
     const next = m ? m[1].replace(/\s+$/, '') + (before.endsWith('\n') ? '\n' : '') : '';
     const shrunk = next.length < before.length * 0.6 && !/\b(remove|delete|shorten|simplify)\b/i.test(step.text);
@@ -328,13 +371,16 @@ function factReport(made) {
   }).join('\n\n');
 }
 
+const forget = (model) => { sizes.delete(model); stops.delete(model); }; // re-read after the model is updated
+
 // Same shape of result as the cloud providers: { text, toolCalls, finish, usage }
 async function chat({ root, model, messages, tools, signal, onText, onThinking, offline }) {
   const ctx = { root, model, signal, onThinking, offline };
   const history = trim(messages);
   const small = await isSmall(ctx); // also learns the model's own stop words
-  const options = { ...CHAT, stop: [...new Set([...(stops.get(model) || []), ...CHAT_STOPS])] };
-  const plain = async (msgs) => ({ ...done(await request(ctx, { messages: toOllama(msgs), options }, onText || (() => {})), []), finish: 'stop' }); // hitting the length cap is the end of the answer, never a reason to continue
+  const asked = textOf(([...messages].reverse().find((m) => m.role === 'user') || {}).content);
+  const stop = [...new Set([...(stops.get(model) || []), ...CHAT_STOPS])];
+  const plain = async (msgs) => ({ ...done(await request(ctx, { messages: toOllama(msgs), options: { ...CHAT, num_predict: GREETING.test(asked) ? 40 : LONG.test(asked) ? 384 : CHAT.num_predict, stop: GREETING.test(asked) ? [...stop, '\n', ' Do you', ' Let me', ' Is there'] : stop } }, onText || (() => {})), []), finish: 'stop' }); // hitting the length cap is the end of the answer, never a reason to continue
   if (!tools || !tools.length) return plain(history);
   if (!small) return nativeTools(ctx, history, tools, onText || (() => {}));
   const sys = history[0] && history[0].role === 'system' ? textOf(history[0].content) : '';
@@ -374,4 +420,4 @@ async function chat({ root, model, messages, tools, signal, onText, onThinking, 
   return result;
 }
 
-module.exports = { chat, plan, validate, intent, codeFile, pageCount, trim, OPTIONS, PAGE_BREAK };
+module.exports = { forget, chat, repeatCut, plan, validate, intent, codeFile, pageCount, trim, OPTIONS, PAGE_BREAK };

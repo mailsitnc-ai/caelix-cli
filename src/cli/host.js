@@ -46,6 +46,7 @@ function createHost() {
           const { plain } = require('./theme');
           const esc = (s) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;');
           const md = createRenderer();
+          content = /<html|<!doctype/i.test(content) ? content : require('../engine/mdfix').fixFences(content);
           const html = /<html|<!doctype/i.test(content) ? content : `<!doctype html><meta charset="utf-8"><body style="font:14px/1.6 sans-serif;max-width:760px;margin:36px auto;white-space:pre-wrap">${esc(content.split('\n').map((l) => (l.trim() === '<!-- pagebreak -->' ? '\f' : plain(md.line(l)))).join('\n')).replace(/\f/g, '<div style="break-after:page"></div>')}`;
           if (fmt === 'html') { fs.writeFileSync(file, html); return file; }
           return require('./browser').renderPdf(file, html);

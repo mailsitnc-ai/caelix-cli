@@ -117,7 +117,7 @@ async function localReload(base, model = LOCAL_MODEL) {
   const st = await localStatus(base); if (!st.online) throw new Error(st.error);
   if (!st.models.some((m) => m.id === model)) throw new Error(`"${model}" is not installed in Ollama. Run "ollama run ${model}" first.`);
   const call = async (body) => { const r = await fetch(st.root + '/api/generate', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ model, stream: false, ...body }), signal: AbortSignal.timeout(120000) }); if (!r.ok) throw new Error(`Ollama answered HTTP ${r.status}: ${(await r.text()).slice(0, 200)}`); await r.text(); };
-  await call({ keep_alive: 0 }); await call({});
+  await call({ keep_alive: 0 }); await call({ keep_alive: '30m' });
   localagent.forget(model); modelCache.delete('local');
   return { model, models: st.models.map((m) => m.id) };
 }

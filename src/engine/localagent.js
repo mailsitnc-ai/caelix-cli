@@ -6,9 +6,9 @@ const os = require('os');
 
 const OPTIONS = Object.freeze({ temperature: 0.15, repeat_penalty: 1.08, repeat_last_n: 64, num_ctx: 4096, num_predict: 2048 }); // Sol v2
 // What Sol is told about where it runs. Same wording lives in scripts/sol.Modelfile.
-const SOL_SYSTEM = 'You are Sol, a sharp local AI coding and reasoning assistant built by Shivam. You run locally inside the CAELIX agent app on macOS, which gives you real tools. '
-  + 'You CAN create PDFs, slide decks (as PDF or HTML, one slide per page), Markdown, text and HTML documents, and full code files or whole projects. Never say you cannot create PDFs or files: CAELIX saves them for you. Mention this only when the user asks about documents, files or code. '
-  + 'When asked to write code, always give complete working files, never placeholders like "rest of code here". Otherwise just answer the message directly and concisely.';
+const SOL_SYSTEM = 'You are Sol, a sharp local AI coding and reasoning assistant built by Shivam, running inside the CAELIX agent app on macOS. '
+  + 'You CAN create PDFs, slide decks (PDF or HTML), Markdown, text and HTML documents, and complete code files or projects; never say you cannot. Mention this only when asked about documents, files or code. '
+  + 'Write complete working code, never placeholders. Otherwise answer directly and briefly.';
 const PAGE_BREAK = '<!-- pagebreak -->';
 // Strict calls (commands, JSON, rewriting a file) copy paths and code exactly, so no repeat penalty there.
 // No stop words are sent: the model's own, from its Modelfile, apply.
@@ -110,7 +110,7 @@ function toOllama(messages) {
 // ---- one request to Ollama ----
 async function request(ctx, body, onText, code) {
   let res;
-  try { res = await fetch(ctx.root + '/api/chat', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ model: ctx.model, stream: true, ...body, options: { ...OPTIONS, ...body.options } }), signal: ctx.signal }); }
+  try { res = await fetch(ctx.root + '/api/chat', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ model: ctx.model, stream: true, keep_alive: '30m', ...body, options: { ...OPTIONS, ...body.options } }), signal: ctx.signal }); }
   catch (e) { if (e.name === 'AbortError') throw e; const le = new Error(ctx.offline); le.status = 0; throw le; }
   if (!res.ok) {
     const t = (await res.text().catch(() => '')).slice(0, 300);
@@ -178,19 +178,66 @@ function docName(u) {
   const about = /\b(?:about|on|of)\s+(?:the\s+)?([\w -]{2,40}?)(?=[.,!?]|\s+(?:with|that|and|in)\b|$)/i.exec(u); return slug(about ? about[1] : '') || 'document';
 }
 const stripFence = (s) => String(s || '').trim().replace(/^```[\w-]*\n/, '').replace(/\n```\s*$/, '').trim();
-async function makeDocument(ctx, u) {
-  const n = pageCount(u); const slides = SLIDES.test(u); const pages = []; const heads = []; let usage = null;
-  for (let i = 1; i <= n; i++) {
-    const sys = slides ? 'You write one slide in Markdown. Output only the slide: a heading with the slide title, then 3 to 5 short bullet points. No code fences, no comments about what you are doing.' : 'You write one page of a document in Markdown. Output only the page text: a heading, then several full paragraphs (about 300 words). No code fences, no comments about what you are doing.';
-    const ask = `Request: ${u}\n` + (n > 1 ? `Write ${slides ? 'slide' : 'page'} ${i} of ${n}.` + (heads.length ? ` Earlier pages covered: ${heads.join('; ')}. Cover something different.` : ' Start with the introduction.') : 'Write the whole document.');
-    let r = await request(ctx, { messages: [{ role: 'system', content: sys }, { role: 'user', content: ask }] });
-    if (stripFence(r.text).length < (slides ? 25 : 80)) r = await request(ctx, { messages: [{ role: 'system', content: sys }, { role: 'user', content: ask + '\nYour last answer was too short. Write the full ' + (slides ? 'slide' : 'page') + ' now.' }] });
-    const page = stripFence(r.text); if (page) { pages.push(page); heads.push((page.split('\n').find((l) => l.trim()) || '').replace(/^#+\s*/, '').slice(0, 60)); }
-    usage = r.usage || usage;
+// the document's own title, when the user gave one: titled "Beginner's Guide to Python"
+function docTitle(u) {
+  const m = /\b(?:titled|called|named)\s+(?:["“](.+?)["”]|'(.+?)'(?=[\s.,!?]|$))/i.exec(u); if (m) return (m[1] || m[2]).trim();
+  const w = /\b(?:titled|called|named)\s+([\w -]{1,40}?)(?=\s+(?:about|on|with|that|for|which)\b|[.,!?]|$)/i.exec(u); return w ? w[1].trim() : '';
+}
+// Phase 1: exactly n page topics as strict JSON. A small model asked for a whole document in one go restarts it; asked for a list it does not.
+async function outline(ctx, u, n, slides) {
+  const sys = `You plan a ${slides ? 'slide deck' : 'document'}. Reply with JSON: {"pages": [...]} holding exactly ${n} short, different ${slides ? 'slide' : 'page'} titles in reading order. Do not include a table of contents or the document title.`;
+  const schema = { type: 'object', properties: { pages: { type: 'array', items: { type: 'string' }, minItems: n, maxItems: n } }, required: ['pages'] };
+  let ask = `Request: ${u}`; let got = [];
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const r = await request(ctx, { messages: [{ role: 'system', content: sys }, { role: 'user', content: ask }], format: schema, options: { ...STRICT, num_predict: 250 } }, null, true);
+    const v = parseJson(stripFence(r.text)); got = v && Array.isArray(v.pages) ? v.pages.map((x) => String(x).replace(/^[\d.)\s:-]+/, '').trim()).filter(Boolean) : [];
+    if (got.length === n && new Set(got.map((x) => x.toLowerCase())).size === n) return got;
+    ask = `Request: ${u}\nSend exactly ${n} different titles.`;
   }
-  if (!pages.length) return null;
+  const seen = new Set(); got = got.filter((x) => !seen.has(x.toLowerCase()) && seen.add(x.toLowerCase())).slice(0, n); // fewer than asked: fill in so the page count is still exact
+  while (got.length < n) got.push((slides ? 'Slide ' : 'Part ') + (got.length + 1));
+  return got;
+}
+// the model writes only the body; CAELIX owns every heading, so no page can repeat the title or a contents list
+function cleanPage(text, title) {
+  const same = (l) => title && l.replace(/^#+\s*|[*_]/g, '').trim().toLowerCase() === title.toLowerCase();
+  let raw = String(text).trim().replace(/^```(?:markdown|md)?[ \t]*\n/, ''); if (/^```(?:markdown|md)?[ \t]*\n/i.test(String(text).trim())) raw = raw.replace(/\n```\s*$/, ''); // a whole reply wrapped in a fence
+  const kept = []; let skip = false;
+  for (const l of raw.split('\n')) { // a contents list, wherever it sits
+    if (/^\s*(#+\s*|\*\*)?\s*(table of )?contents\b/i.test(l)) { skip = true; continue; }
+    if (skip && (/^\s*([-*]|\d+[.)])\s/.test(l) || !l.trim())) continue;
+    skip = false; kept.push(l);
+  }
+  while (kept.length && (!kept[0].trim() || /^#+\s/.test(kept[0]) || same(kept[0]))) kept.shift(); // a heading the model added at the top
+  let fenced = false; // the page already has its heading; any the model adds become sub-headings (but a # inside code is a comment)
+  return kept.filter((l) => !same(l)).map((l) => { if (/^\s*(```|~~~)/.test(l)) fenced = !fenced; return !fenced && /^#{1,6}[ \t]+/.test(l) ? l.replace(/^#{1,6}[ \t]+/, '### ') : l; }).join('\n').trim();
+}
+// a page that hit the length cap ends mid-sentence: keep everything up to its last complete line
+function endCleanly(text) {
+  const lines = String(text).split('\n'); let fenced = false; for (const l of lines) if (/^\s*(```|~~~)/.test(l)) fenced = !fenced;
+  if (fenced) { lines.pop(); return lines.join('\n').replace(/\s+$/, '') + '\n```'; } // drop the half-written code line, close the block
+  while (lines.length > 1 && !/[.!?:)`]\s*$/.test(lines[lines.length - 1])) lines.pop();
+  return lines.join('\n');
+}
+const PAGE_TOKENS = 280; // about 30 seconds for five pages on an Apple A-series chip; longer pages only add waiting
+async function makeDocument(ctx, u) {
+  const n = pageCount(u); const slides = SLIDES.test(u); const title = docTitle(u); let usage = null;
+  const topics = n > 1 ? await outline(ctx, u, n, slides) : [''];
+  const sys = slides ? 'You write the bullet points of ONE slide in Markdown: 3 to 5 short bullets. Write no title, no heading, no introduction, no code fences.'
+    : 'You write the body of ONE page of a larger document in Markdown: 90 to 140 words (short paragraphs or bullets, plus one small code example if it helps). Write no document title, no table of contents, no overall introduction or conclusion, and no heading. Put code in fenced blocks at the left margin.';
+  const page = async (i) => {
+    const ask = `Request: ${u}\n` + (n > 1 ? `You are writing ${slides ? 'slide' : 'page'} ${i + 1} of ${n}: "${topics[i]}". Write only that.` : 'Write the whole thing.');
+    const min = slides ? 25 : 80; let r = await request(ctx, { messages: [{ role: 'system', content: sys }, { role: 'user', content: ask }], options: { num_predict: PAGE_TOKENS } }, null);
+    if (cleanPage(r.text, title).length < min) r = await request(ctx, { messages: [{ role: 'system', content: sys }, { role: 'user', content: ask + '\nYour last answer was too short. Write the full text now.' }], options: { num_predict: PAGE_TOKENS } }, null);
+    usage = r.usage || usage; const body = cleanPage(r.finish === 'length' ? endCleanly(r.text) : r.text, title);
+    return (i === 0 && title ? `# ${title}\n\n` : '') + (topics[i] ? `${slides ? '#' : '##'} ${topics[i]}\n\n` : '') + body;
+  };
+  const pages = []; const todo = [...Array(n).keys()]; // the pages do not depend on each other, so they are written at the same time (Ollama queues what it cannot run together)
+  await Promise.all(Array.from({ length: Math.min(3, n) }, async () => { for (let i; (i = todo.shift()) !== undefined;) pages[i] = await page(i); }));
+  if (pages.some((p) => p.replace(/^#+.*$/gm, '').trim().length < 20)) return null;
   const format = /\bhtml\b/i.test(u) ? 'html' : /\b(markdown|\.md)\b/i.test(u) ? 'md' : /\btxt\b|text file/i.test(u) ? 'txt' : 'pdf';
-  return done({ usage, finish: 'stop' }, [{ name: 'WriteDocument', args: { filename: docName(u), format, content: pages.join(format === 'pdf' || format === 'html' ? `\n\n${PAGE_BREAK}\n\n` : '\n\n') } }], /\b(pptx?|powerpoint)\b/i.test(u) ? `CAELIX cannot write PowerPoint files yet, so I made the ${slides ? 'slides' : 'document'} as a ${format.toUpperCase()}, one ${slides ? 'slide' : 'page'} per page.\n\n` : /\b(docx?|word)\b/i.test(u) ? `CAELIX cannot write Word files yet, so I made it as a ${format.toUpperCase()}.\n\n` : '');
+  const note = /\b(pptx?|powerpoint)\b/i.test(u) ? `CAELIX cannot write PowerPoint files yet, so I made the ${slides ? 'slides' : 'document'} as a ${format.toUpperCase()}, one ${slides ? 'slide' : 'page'} per page.\n\n` : /\b(docx?|word)\b/i.test(u) ? `CAELIX cannot write Word files yet, so I made it as a ${format.toUpperCase()}.\n\n` : '';
+  return done({ usage, finish: 'stop' }, [{ name: 'WriteDocument', args: { filename: slug(title) || docName(u), format, content: pages.join(format === 'pdf' || format === 'html' ? `\n\n${PAGE_BREAK}\n\n` : '\n\n') } }], note);
 }
 
 // ---- code: ask for the whole program in one block, then ONE Write call ----
@@ -425,4 +472,4 @@ async function chat({ root, model, messages, tools, signal, onText, onThinking, 
   return result;
 }
 
-module.exports = { SOL_SYSTEM, forget, chat, repeatCut, plan, validate, intent, codeFile, pageCount, trim, OPTIONS, PAGE_BREAK };
+module.exports = { cleanPage, endCleanly, SOL_SYSTEM, forget, chat, repeatCut, plan, validate, intent, codeFile, pageCount, trim, OPTIONS, PAGE_BREAK };

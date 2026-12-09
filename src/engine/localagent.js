@@ -5,6 +5,10 @@
 const os = require('os');
 
 const OPTIONS = Object.freeze({ temperature: 0.15, repeat_penalty: 1.08, repeat_last_n: 64, num_ctx: 4096, num_predict: 2048 }); // Sol v2
+// What Sol is told about where it runs. Same wording lives in scripts/sol.Modelfile.
+const SOL_SYSTEM = 'You are Sol, a sharp local AI coding and reasoning assistant built by Shivam. You run locally inside the CAELIX agent app on macOS, which gives you real tools. '
+  + 'You CAN create PDFs, slide decks (as PDF or HTML, one slide per page), Markdown, text and HTML documents, and full code files or whole projects. Never say you cannot create PDFs or files: CAELIX saves them for you. Mention this only when the user asks about documents, files or code. '
+  + 'When asked to write code, always give complete working files, never placeholders like "rest of code here". Otherwise just answer the message directly and concisely.';
 const PAGE_BREAK = '<!-- pagebreak -->';
 // Strict calls (commands, JSON, rewriting a file) copy paths and code exactly, so no repeat penalty there.
 // No stop words are sent: the model's own, from its Modelfile, apply.
@@ -147,14 +151,19 @@ const done = (out, calls, text) => ({ text: text === undefined ? out.text : text
 // ---- what kind of request is this? ----
 const MAKE = /\b(write|create|make|build|generate|save|develop|code|draft|prepare|produce)\b/i;
 const COMPUTER = /\b(run|execute|open|launch|kill|list|ls|install|uninstall|delete|remove|move|copy|rename|mkdir|download|git|npm|pip|brew|curl|ping|terminal|command|folder|directory|files?|disk|storage|memory|ram|cpu|battery|process(es)?|port|search|look up|google)\b/i;
-const CODE_NOUN = /\b(app|application|web ?page|website|site|game|tool|tracker|calculator|script|program|landing page|dashboard|component|function|class)\b|\.(py|js|mjs|ts|html?|css|json|sh|c|cpp|java|go|rs|rb|php|swift|kt|sql)\b/i;
+const CODE_NOUN = /\b(full file|complete file|whole file|app|application|web ?page|website|site|game|tool|tracker|calculator|script|program|landing page|dashboard|component|function|class)\b|\.(py|js|mjs|ts|html?|css|json|sh|c|cpp|java|go|rs|rb|php|swift|kt|sql)\b/i;
+const SLIDES = /\b(pptx?|powerpoint|slides?|slide ?deck|presentation|deck)\b/i;
+const MAKEABLE = /\b(pdfs?|pptx?|powerpoint|slides?|presentations?|decks?|documents?|docx?|word docs?|reports?|essays?|files?|code|programs?|scripts?|apps?)\b/i;
+const CAN_YOU = /^\s*(can|could|will|would) you\b|^\s*are you (able|capable)\b|^\s*do you (know how|support)\b|^\s*is it possible\b/i;
+const HAS_TOPIC = /\b(about|on|of|for|called|named|titled|that|which|with|summary)\b/i;
 const QUESTION = /^\s*(what|why|how|who|when|explain|tell me about|define|is|are|does|do|can you explain)\b/i;
 function intent(text, tools) {
   const has = (n) => fnsOf(tools).some((f) => f.name === n); const u = String(text || '');
   if (u.startsWith('[CAELIX')) return 'chat';
   const mine = /\b(my|this) (computer|mac|laptop|machine|folder|directory|desktop|downloads|documents|disk)\b|\b(disk|storage) space\b|\bfree (space|memory)\b|\bwhich folder\b/i.test(u);
+  if (CAN_YOU.test(u) && MAKE.test(u) && MAKEABLE.test(u) && !HAS_TOPIC.test(u.replace(/^\s*(can|could|will|would) you\b/i, ''))) return 'capability'; // "can you write pdfs" is a question about me, not a request for a PDF about "pdfs"
   if (QUESTION.test(u) && !mine && !MAKE.test(u)) return 'chat';
-  if (has('WriteDocument') && MAKE.test(u) && /\b(pdf|document|report|essay|docx?)\b/i.test(u) && !/\.(py|js|ts|sh)\b/i.test(u)) return 'document';
+  if (has('WriteDocument') && MAKE.test(u) && (/\b(pdf|document|report|essay|docx?)\b/i.test(u) || SLIDES.test(u)) && !/\.(py|js|ts|sh)\b/i.test(u)) return 'document';
   if (has('Write') && MAKE.test(u) && CODE_NOUN.test(u)) return 'code';
   if (ACTION_TOOLS.some(has) && (COMPUTER.test(u) || mine)) return 'action';
   return 'chat';
@@ -162,26 +171,26 @@ function intent(text, tools) {
 
 // ---- documents: one generation per page, then ONE WriteDocument call holding all of them ----
 const WORDS = { one: 1, two: 2, three: 3, four: 4, five: 5, six: 6, seven: 7, eight: 8, nine: 9, ten: 10 };
-function pageCount(u) { const m = /\b(\d{1,2}|one|two|three|four|five|six|seven|eight|nine|ten)[ -]?pages?\b/i.exec(u); return Math.min(10, Math.max(1, m ? (Number(m[1]) || WORDS[m[1].toLowerCase()]) : 1)); }
+function pageCount(u) { const m = /\b(\d{1,2}|one|two|three|four|five|six|seven|eight|nine|ten)[ -]?(?:pages?|slides?)\b/i.exec(u); return Math.min(10, Math.max(1, m ? (Number(m[1]) || WORDS[m[1].toLowerCase()]) : SLIDES.test(u) ? 5 : 1)); }
 const slug = (s) => String(s || '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 40);
 function docName(u) {
   const named = /\b(?:called|named|titled)\s+["']?([\w -]{1,40}?)["']?(?=\s+(?:about|on|with|that|for|which)\b|[.,!?]|$)/i.exec(u); if (named) return slug(named[1]);
-  const about = /\b(?:about|on)\s+(?:the\s+)?([\w -]{2,40}?)(?=[.,!?]|\s+(?:with|that|and|in)\b|$)/i.exec(u); return slug(about ? about[1] : '') || 'document';
+  const about = /\b(?:about|on|of)\s+(?:the\s+)?([\w -]{2,40}?)(?=[.,!?]|\s+(?:with|that|and|in)\b|$)/i.exec(u); return slug(about ? about[1] : '') || 'document';
 }
 const stripFence = (s) => String(s || '').trim().replace(/^```[\w-]*\n/, '').replace(/\n```\s*$/, '').trim();
 async function makeDocument(ctx, u) {
-  const n = pageCount(u); const pages = []; const heads = []; let usage = null;
+  const n = pageCount(u); const slides = SLIDES.test(u); const pages = []; const heads = []; let usage = null;
   for (let i = 1; i <= n; i++) {
-    const sys = 'You write one page of a document in Markdown. Output only the page text: a heading, then several full paragraphs (about 300 words). No code fences, no comments about what you are doing.';
-    const ask = `Request: ${u}\n` + (n > 1 ? `Write page ${i} of ${n}.` + (heads.length ? ` Earlier pages covered: ${heads.join('; ')}. Cover something different.` : ' Start with the introduction.') : 'Write the whole document.');
+    const sys = slides ? 'You write one slide in Markdown. Output only the slide: a heading with the slide title, then 3 to 5 short bullet points. No code fences, no comments about what you are doing.' : 'You write one page of a document in Markdown. Output only the page text: a heading, then several full paragraphs (about 300 words). No code fences, no comments about what you are doing.';
+    const ask = `Request: ${u}\n` + (n > 1 ? `Write ${slides ? 'slide' : 'page'} ${i} of ${n}.` + (heads.length ? ` Earlier pages covered: ${heads.join('; ')}. Cover something different.` : ' Start with the introduction.') : 'Write the whole document.');
     let r = await request(ctx, { messages: [{ role: 'system', content: sys }, { role: 'user', content: ask }] });
-    if (stripFence(r.text).length < 80) r = await request(ctx, { messages: [{ role: 'system', content: sys }, { role: 'user', content: ask + '\nYour last answer was too short. Write the full page now.' }] });
+    if (stripFence(r.text).length < (slides ? 25 : 80)) r = await request(ctx, { messages: [{ role: 'system', content: sys }, { role: 'user', content: ask + '\nYour last answer was too short. Write the full ' + (slides ? 'slide' : 'page') + ' now.' }] });
     const page = stripFence(r.text); if (page) { pages.push(page); heads.push((page.split('\n').find((l) => l.trim()) || '').replace(/^#+\s*/, '').slice(0, 60)); }
     usage = r.usage || usage;
   }
   if (!pages.length) return null;
   const format = /\bhtml\b/i.test(u) ? 'html' : /\b(markdown|\.md)\b/i.test(u) ? 'md' : /\btxt\b|text file/i.test(u) ? 'txt' : 'pdf';
-  return done({ usage, finish: 'stop' }, [{ name: 'WriteDocument', args: { filename: docName(u), format, content: pages.join(format === 'pdf' || format === 'html' ? `\n\n${PAGE_BREAK}\n\n` : '\n\n') } }], '');
+  return done({ usage, finish: 'stop' }, [{ name: 'WriteDocument', args: { filename: docName(u), format, content: pages.join(format === 'pdf' || format === 'html' ? `\n\n${PAGE_BREAK}\n\n` : '\n\n') } }], /\b(pptx?|powerpoint)\b/i.test(u) ? `CAELIX cannot write PowerPoint files yet, so I made the ${slides ? 'slides' : 'document'} as a ${format.toUpperCase()}, one ${slides ? 'slide' : 'page'} per page.\n\n` : /\b(docx?|word)\b/i.test(u) ? `CAELIX cannot write Word files yet, so I made it as a ${format.toUpperCase()}.\n\n` : '');
 }
 
 // ---- code: ask for the whole program in one block, then ONE Write call ----
@@ -313,7 +322,7 @@ function plan(u, tools, earlier) {
     const f = fileIn(c) || file;
     if (RUN.test(c) && has('Bash')) steps.push({ kind: 'run', file: f });
     else if (f && has('Read') && READ.test(c) && !MAKE.test(c)) steps.push({ kind: 'read', file: f });
-    else { const kind = intent(c, tools); if (kind !== 'chat') steps.push({ kind, text: c }); }
+    else { const kind = intent(c, tools); if (kind !== 'chat' && kind !== 'capability') steps.push({ kind, text: c }); }
   }
   return steps.slice(0, MAX_STEPS);
 }
@@ -362,6 +371,12 @@ function factReport(made) {
   }).join('\n\n');
 }
 
+// "can you write pdfs?": answered by CAELIX itself, since a 1.5B model denies what the app can do
+function capability(u) {
+  const e = /\b(pptx?|powerpoint)\b/i.test(u) ? 'PowerPoint files are not supported yet, but I can make the slides as a PDF (one slide per page) or an HTML page. ' : /\b(docx?|word)\b/i.test(u) ? 'Word files are not supported yet, but I can make the document as a PDF, HTML or Markdown file. ' : '';
+  const what = SLIDES.test(u) ? 'Yes. ' + e + 'Tell me the topic, for example: "make a 5 slide presentation about Python".' : /\b(code|program|script|app|files?)\b/i.test(u) && !/\b(pdf|document|report)\b/i.test(u) ? 'Yes, I can write complete code files and whole projects on your computer. Tell me what to build, for example: "build a to-do app".' : 'Yes. ' + e + 'I can create PDFs, HTML, Markdown and text documents, and they are saved in your CAELIX Chats folder. Tell me the topic, for example: "make a 3-page PDF about Python basics".';
+  return what;
+}
 const forget = (model) => { sizes.delete(model); }; // re-read after the model is updated
 
 // Same shape of result as the cloud providers: { text, toolCalls, finish, usage }
@@ -374,7 +389,7 @@ async function chat({ root, model, messages, tools, signal, onText, onThinking, 
   if (!small) return nativeTools(ctx, history, tools, onText || (() => {}));
   const sys = history[0] && history[0].role === 'system' ? textOf(history[0].content) : '';
   const memory = sys.indexOf('\nSaved memories');
-  const talk = () => plain([{ role: 'system', content: 'You are Sol, a sharp local AI coding and reasoning assistant built by Shivam. Give clear, concise answers.' + (memory >= 0 ? sys.slice(memory) : '') }, ...history.filter((m) => m.role !== 'tool' && m.role !== 'system' && !m.tool_calls)]);
+  const talk = () => plain([{ role: 'system', content: SOL_SYSTEM + (memory >= 0 ? sys.slice(memory) : '') }, ...history.filter((m) => m.role !== 'tool' && m.role !== 'system' && !m.tool_calls)]);
   const real = (m) => m.role === 'user' && !textOf(m.content).startsWith('[CAELIX');
   let at = messages.length - 1; while (at >= 0 && !real(messages[at])) at--;
   const last = messages[messages.length - 1];
@@ -382,6 +397,7 @@ async function chat({ root, model, messages, tools, signal, onText, onThinking, 
   const u = textOf(messages[at].content).split('\n\n[CAELIX note')[0];
   const made = stepsDone(messages, at);
   const earlier = messages.slice(0, at).filter((m) => m.role !== 'system').reverse().map((m) => textOf(m.content) + ' ' + JSON.stringify(m.tool_calls || '')).join(' ');
+  if (!made.length && intent(u, tools) === 'capability') { const text = capability(u); if (onText) onText(text); return done({ usage: null, finish: 'stop' }, [], text); }
   const steps = plan(u, tools, earlier);
   const summarise = () => plain([{ role: 'system', content: 'You report what was done. Answer in one to four short sentences using only the results shown. If something failed, say so. Do not write code or JSON.' }, { role: 'user', content: `The user asked: ${u.slice(0, 600)}\n` + made.map((d, n) => `Step ${n + 1}, ${d.name} ${String(d.args.file_path || d.args.command || d.args.query || d.args.filename || '').slice(0, 200)}\nResult: ${d.result.slice(0, made.length > 1 ? 600 : 2500)}`).join('\n') }]);
   // the model only words the answer when there is something to digest (web results, or "summarise / explain this file")
@@ -409,4 +425,4 @@ async function chat({ root, model, messages, tools, signal, onText, onThinking, 
   return result;
 }
 
-module.exports = { forget, chat, repeatCut, plan, validate, intent, codeFile, pageCount, trim, OPTIONS, PAGE_BREAK };
+module.exports = { SOL_SYSTEM, forget, chat, repeatCut, plan, validate, intent, codeFile, pageCount, trim, OPTIONS, PAGE_BREAK };

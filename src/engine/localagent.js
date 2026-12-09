@@ -4,17 +4,11 @@
 // Talks to Ollama's native /api/chat, because its OpenAI-style endpoint ignores num_ctx and the repeat settings.
 const os = require('os');
 
-const OPTIONS = Object.freeze({ temperature: 0.25, repeat_penalty: 1.28, repeat_last_n: 128, num_ctx: 4096, num_predict: 2048 });
+const OPTIONS = Object.freeze({ temperature: 0.15, repeat_penalty: 1.08, repeat_last_n: 64, num_ctx: 4096, num_predict: 2048 }); // Sol v2
 const PAGE_BREAK = '<!-- pagebreak -->';
-// Every request sends its own sampling, by what it is for, so no chat (old or new) ever runs on looping defaults.
-const STRICT = Object.freeze({ temperature: 0.15, repeat_penalty: 1.0 }); // commands, JSON, rewriting a file: paths and code are copied exactly
-const CODE = Object.freeze({ temperature: 0.15, repeat_penalty: 1.05, repeat_last_n: 64, num_predict: 2048 });
-const CHAT = Object.freeze({ temperature: 0.25, repeat_penalty: 1.32, repeat_last_n: 128, num_predict: 180 });
-const LONG = /\b(explain|explanation|why|how|describe|detail(ed|s)?|compare|difference|list|steps?|summari[sz]e|guide|teach)\b/i;
-const CHAT_STOPS = ['<|im_start|>', '<|im_end|>', '<|endoftext|>', '</think>', 'Goodbye!', 'Happy coding!', "Let me know if there's anything else", '\n\nSo, let me', '\n\nOkay, so', '\n\nFirst, I need to understand',
-  'Goodbye again!', '\n\nHmm,', 'Best regards,', ' Okay, so', '\nOkay, so', ' Hmm,', '\nHmm,', '\n\nIs there anything', '\n\nLet me know',
-  ' So if ', '\n\nSo if ', ' So when ', '\n\nSo when ', 'I hope that helps', 'I hope this helps', '\n\nDoes that', '\n\nSo next time', 'Okay, let me', "\n\nI'm sorry", '\n\nFeel free',
-  '\n\nThank you', '\n\nNo problem', '\n\nIs that okay', '\n\nIs that all right', '\n\nYou too!', "\n\nI'm glad I was able", '\n\nFeel free to ask']; // the muse often starts on the answer's own line
+// Strict calls (commands, JSON, rewriting a file) copy paths and code exactly, so no repeat penalty there.
+// No stop words are sent: the model's own, from its Modelfile, apply.
+const STRICT = Object.freeze({ repeat_penalty: 1.0 });
 
 // ---- hard stop for loops: where does the text start repeating itself? -1 = it does not ----
 function repeatCut(text, code) {
@@ -48,11 +42,6 @@ function safeLength(text) {
   const para = text.lastIndexOf('\n\n'); if (para >= 0) { const tail = text.slice(para + 2); if (tail && text.slice(0, para).includes(tail)) return para + 2; }
   return text.length;
 }
-// two short example turns: the model copies their length
-const GREETING = /^\s*(hi+|hey+|hello+|yo|sup|howdy|dude|bro|good (morning|evening|afternoon))( there| sol)?[\s!.,?]*$/i;
-// a greeting gets a greeting back: the example is the length and tone wanted
-const GREETING_SHOTS = ['hey', 'yo'].flatMap((q) => [{ role: 'user', content: q }, { role: 'assistant', content: "Hey there! How's everything going?" }]);
-const SHORT_SHOTS = [{ role: 'user', content: 'hello' }, { role: 'assistant', content: 'Hello! What can I do for you?' }, { role: 'user', content: '7*6' }, { role: 'assistant', content: '42' }, { role: 'user', content: 'What is the largest planet?' }, { role: 'assistant', content: 'Jupiter.' }];
 const MAX_STEPS = 3; // tool calls per user request
 const MAX_REWRITE = 4500; // characters: the largest file that can be rewritten safely inside a 4096-token window
 const MAX_HISTORY = 6500; // characters: leaves room for the reply inside a 4096-token window
@@ -220,7 +209,7 @@ async function makeCode(ctx, u, tools) {
   const sys = 'Reply with the complete, working code for the request inside ONE fenced code block with a language tag. For a web page make ONE html file with the css in <style> and the javascript in <script>. No explanation.';
   let ask = u;
   for (let attempt = 0; attempt < 2; attempt++) {
-    const r = await request(ctx, { messages: [{ role: 'system', content: sys }, { role: 'user', content: ask }], options: CODE }, null, true);
+    const r = await request(ctx, { messages: [{ role: 'system', content: sys }, { role: 'user', content: ask }] }, null, true);
     const call = codeFile(u, r.text);
     if (call && !validate(call, tools)) return done(r, [call], '');
     ask = u + '\nYour last answer had no usable code block. Send only the code, in one fenced block.';
@@ -286,14 +275,13 @@ async function nativeTools(ctx, history, tools, onText) {
   }
 }
 
-const sizes = new Map(); const stops = new Map();
+const sizes = new Map();
 async function isSmall(ctx) { // small or tool-less models get the guided path
   if (sizes.has(ctx.model)) return sizes.get(ctx.model);
   try {
     const r = await fetch(ctx.root + '/api/show', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ model: ctx.model }), signal: AbortSignal.timeout(2500) });
     const j = await r.json(); const m = /([\d.]+)\s*([BM])/i.exec((j.details && j.details.parameter_size) || ''); const billions = m ? Number(m[1]) / (m[2].toUpperCase() === 'M' ? 1000 : 1) : 0;
     const small = (Array.isArray(j.capabilities) && !j.capabilities.includes('tools')) || (billions > 0 && billions <= 2) || /^sol(:|$)/.test(ctx.model);
-    stops.set(ctx.model, [...String(j.parameters || '').matchAll(/^stop\s+"(.*)"\s*$/gm)].map((x) => x[1])); // sending stop replaces the model's own, so keep them
     sizes.set(ctx.model, small); return small;
   } catch (_) { return true; }
 }
@@ -374,27 +362,19 @@ function factReport(made) {
   }).join('\n\n');
 }
 
-const forget = (model) => { sizes.delete(model); stops.delete(model); }; // re-read after the model is updated
+const forget = (model) => { sizes.delete(model); }; // re-read after the model is updated
 
 // Same shape of result as the cloud providers: { text, toolCalls, finish, usage }
 async function chat({ root, model, messages, tools, signal, onText, onThinking, offline }) {
   const ctx = { root, model, signal, onThinking, offline };
   const history = trim(messages);
-  const small = await isSmall(ctx); // also learns the model's own stop words
-  const asked = textOf(([...messages].reverse().find((m) => m.role === 'user') || {}).content);
-  const stop = [...new Set([...(stops.get(model) || []), ...CHAT_STOPS])];
-  // a greeting's reply ends at its first question (or second sentence): whatever follows is the model talking to itself
-  const greetingEnd = (t) => { const q = /^[\s\S]*?\?/.exec(t); const two = /^[\s\S]*?[.!](?:\s+[\s\S]*?[.!?]|$)/.exec(t); return (q || two ? (q || two)[0] : t).trim(); };
-  const answer = async (body) => {
-    if (!GREETING.test(asked)) return request(ctx, body, onText || (() => {}));
-    const r = await request(ctx, body); r.text = greetingEnd(r.text); if (onText && r.text) onText(r.text); return r;
-  };
-  const plain = async (msgs) => ({ ...done(await answer({ messages: toOllama(msgs), options: { ...CHAT, ...(GREETING.test(asked) ? { repeat_penalty: 1.0 } : {}), num_predict: GREETING.test(asked) ? 40 : LONG.test(asked) ? 384 : CHAT.num_predict, stop: GREETING.test(asked) ? [...stop, '\n', ' Do you', ' Let me', ' Is there'] : stop } }), []), finish: 'stop' }); // hitting the length cap is the end of the answer, never a reason to continue
+  const small = await isSmall(ctx);
+  const plain = async (msgs) => ({ ...done(await request(ctx, { messages: toOllama(msgs) }, onText || (() => {})), []), finish: 'stop' }); // hitting the length cap is the end of the answer, never a reason to continue
   if (!tools || !tools.length) return plain(history);
   if (!small) return nativeTools(ctx, history, tools, onText || (() => {}));
   const sys = history[0] && history[0].role === 'system' ? textOf(history[0].content) : '';
   const memory = sys.indexOf('\nSaved memories');
-  const talk = () => plain([{ role: 'system', content: 'You are Sol, a concise local AI assistant. Answer the user\'s message directly in 1–3 sentences and stop immediately. Never simulate the user\'s reply.' + (memory >= 0 ? sys.slice(memory) : '') }, ...(GREETING.test(asked) ? GREETING_SHOTS : SHORT_SHOTS), ...history.filter((m) => m.role !== 'tool' && m.role !== 'system' && !m.tool_calls)]);
+  const talk = () => plain([{ role: 'system', content: 'You are Sol, a sharp local AI coding and reasoning assistant built by Shivam. Give clear, concise answers.' + (memory >= 0 ? sys.slice(memory) : '') }, ...history.filter((m) => m.role !== 'tool' && m.role !== 'system' && !m.tool_calls)]);
   const real = (m) => m.role === 'user' && !textOf(m.content).startsWith('[CAELIX');
   let at = messages.length - 1; while (at >= 0 && !real(messages[at])) at--;
   const last = messages[messages.length - 1];

@@ -16,7 +16,7 @@ const PROVIDERS = [
   { id: 'runcrate', name: 'Runcrate', base: 'https://api.runcrate.ai/v1', keyHint: 'key', docs: 'https://www.runcrate.ai/dashboard/api-keys', note: 'Free weekly allowance with a GitHub sign-in (account at least 30 days old). Only the free models are listed.' },
   { id: 'zai', name: 'Z.ai (GLM)', base: 'https://api.z.ai/api/paas/v4', editableBase: true, keyHint: 'id.secret', docs: 'https://z.ai/manage-apikey/apikey-list', note: 'Free models: GLM-4.7-Flash, GLM-4.5-Flash, GLM-4.6V-Flash. Use a key made at z.ai (not bigmodel.cn) with the base https://api.z.ai/api/paas/v4. A GLM Coding Plan key needs https://api.z.ai/api/coding/paas/v4 instead.' },
   { id: 'freellmapi', name: 'FreeLLMAPI', base: 'http://localhost:3001/v1', editableBase: true, keyHint: 'freellmapi-…', docs: 'https://github.com/tashfeenahmed/freellmapi', note: 'A free gateway you run yourself (github.com/tashfeenahmed/freellmapi). It pools the free tiers of many providers behind one address. Start it, copy the unified key from its Keys page, and keep the base http://localhost:3001/v1 (change it if you host it elsewhere). The model "auto" lets it pick; "auto:fast" and "auto:smart" also work.' },
-  { id: 'local', name: 'Local (Sol)', local: true, base: 'http://localhost:11434/v1', editableBase: true, keyOptional: true, defaultModel: 'sol', keyHint: 'no key needed', docs: 'https://ollama.com', note: 'Runs on this computer through Ollama. No key, no internet: requests only go to localhost. Start it with: ollama serve, then: ollama run sol. Change the address if Ollama listens elsewhere on this computer.' },
+  { id: 'local', name: 'Local (Arka)', local: true, base: 'http://localhost:11434/v1', editableBase: true, keyOptional: true, defaultModel: 'arka', keyHint: 'no key needed', docs: 'https://ollama.com', note: 'Runs on this computer through Ollama. No key, no internet: requests only go to localhost. Start it with: ollama serve, then: ollama run arka. Change the address if Ollama listens elsewhere on this computer.' },
   { id: 'numes', name: 'Numes', base: 'https://api.numes.ai/api/v1', keyHint: 'key', docs: 'https://numes.ai/dashboard/keys' },
   { id: 'abliteration', name: 'Abliteration AI', base: 'https://api.abliteration.ai/v1', keyHint: 'key', docs: 'https://abliteration.ai' },
   { id: 'omniroute', name: 'OmniRoute', virtual: true, base: '', editableBase: true, keyOptional: true,
@@ -39,7 +39,7 @@ const modelCache = new Map(); // providerId -> {at, models}
 function baseOf(p, overrides) { return ((overrides && overrides[p.id]) || p.base || '').replace(/\/+$/, ''); }
 
 // ---- Local provider (Ollama on this computer). Requests never leave localhost. ----
-const LOCAL_MODEL = 'sol';
+const LOCAL_MODEL = 'arka';
 const isLoopback = (u) => { try { const h = new URL(u).hostname.replace(/^\[|\]$/g, '').toLowerCase(); return h === 'localhost' || h === '127.0.0.1' || h === '::1' || h.endsWith('.localhost'); } catch (_) { return false; } };
 const ollamaRoot = (base) => String(base || '').replace(/\/+$/, '').replace(/\/v1$/i, '');
 const localHelp = (root) => `Local model server not reachable at ${root || 'http://localhost:11434'}. Start it with "ollama serve", then run "ollama run ${LOCAL_MODEL}" once to load the model.`;

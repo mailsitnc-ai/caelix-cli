@@ -196,7 +196,7 @@ async function loop(rt, env, { messages, tools, depth, readOnly }) {
     messages.push({ role: 'assistant', content: r.text || null, ...(r.toolCalls.length ? { tool_calls: r.toolCalls.map((c) => ({ id: c.id, type: 'function', function: { name: c.name, arguments: c.args } })) } : {}) });
     if (depth === 0) { env.emit({ type: 'text_end', id: msgId }); env.emit({ type: 'context', used: estTokens(messages), limit: rt.ctxLimit || 2000000, usage: rt.usage, breakdown: breakdown(messages) }); }
     // A small local model's text answer is final: asking it to continue or try again only sets off another monologue
-    if (!r.toolCalls.length && rt.provider === 'local' && (rt.kind === 'chat' || /^sol(:|$)/.test(rt.model || ''))) {
+    if (!r.toolCalls.length && rt.provider === 'local' && (rt.kind === 'chat' || /^arka(:|$)/.test(rt.model || ''))) {
       final = r.text; if (depth > 0) break;
       rt.lastFail = lastFailed.slice(); env.emit({ type: 'stop', reason: 'finished', detail: 'The model answered.' }); return final;
     }

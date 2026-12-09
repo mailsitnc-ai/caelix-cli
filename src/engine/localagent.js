@@ -4,9 +4,9 @@
 // Talks to Ollama's native /api/chat, because its OpenAI-style endpoint ignores num_ctx and the repeat settings.
 const os = require('os');
 
-const OPTIONS = Object.freeze({ temperature: 0.15, repeat_penalty: 1.08, repeat_last_n: 64, num_ctx: 4096, num_predict: 2048 }); // Sol v2
-// What Sol is told about where it runs. Same wording lives in scripts/sol.Modelfile.
-const SOL_SYSTEM = 'You are Sol, a sharp local AI coding and reasoning assistant built by Shivam, running inside the CAELIX agent app on macOS. '
+const OPTIONS = Object.freeze({ temperature: 0.15, repeat_penalty: 1.08, repeat_last_n: 64, num_ctx: 4096, num_predict: 2048 }); // Arka v2
+// What Arka is told about where it runs. Same wording lives in scripts/arka.Modelfile.
+const ARKA_SYSTEM = 'You are Arka, a sharp local AI coding and reasoning assistant built by Shivam, running inside the CAELIX agent app on macOS. '
   + 'You CAN create PDFs, slide decks (PDF or HTML), Markdown, text and HTML documents, and complete code files or projects; never say you cannot. Mention this only when asked about documents, files or code. '
   + 'Write complete working code, never placeholders. Otherwise answer directly and briefly.';
 const PAGE_BREAK = '<!-- pagebreak -->';
@@ -337,7 +337,7 @@ async function isSmall(ctx) { // small or tool-less models get the guided path
   try {
     const r = await fetch(ctx.root + '/api/show', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ model: ctx.model }), signal: AbortSignal.timeout(2500) });
     const j = await r.json(); const m = /([\d.]+)\s*([BM])/i.exec((j.details && j.details.parameter_size) || ''); const billions = m ? Number(m[1]) / (m[2].toUpperCase() === 'M' ? 1000 : 1) : 0;
-    const small = (Array.isArray(j.capabilities) && !j.capabilities.includes('tools')) || (billions > 0 && billions <= 2) || /^sol(:|$)/.test(ctx.model);
+    const small = (Array.isArray(j.capabilities) && !j.capabilities.includes('tools')) || (billions > 0 && billions <= 2) || /^arka(:|$)/.test(ctx.model);
     sizes.set(ctx.model, small); return small;
   } catch (_) { return true; }
 }
@@ -428,6 +428,7 @@ const forget = (model) => { sizes.delete(model); }; // re-read after the model i
 
 // Same shape of result as the cloud providers: { text, toolCalls, finish, usage }
 async function chat({ root, model, messages, tools, signal, onText, onThinking, offline }) {
+  if (model === 'sol') model = 'arka'; // the model was renamed; a saved choice of the old name still works
   const ctx = { root, model, signal, onThinking, offline };
   const history = trim(messages);
   const small = await isSmall(ctx);
@@ -436,7 +437,7 @@ async function chat({ root, model, messages, tools, signal, onText, onThinking, 
   if (!small) return nativeTools(ctx, history, tools, onText || (() => {}));
   const sys = history[0] && history[0].role === 'system' ? textOf(history[0].content) : '';
   const memory = sys.indexOf('\nSaved memories');
-  const talk = () => plain([{ role: 'system', content: SOL_SYSTEM + (memory >= 0 ? sys.slice(memory) : '') }, ...history.filter((m) => m.role !== 'tool' && m.role !== 'system' && !m.tool_calls)]);
+  const talk = () => plain([{ role: 'system', content: ARKA_SYSTEM + (memory >= 0 ? sys.slice(memory) : '') }, ...history.filter((m) => m.role !== 'tool' && m.role !== 'system' && !m.tool_calls)]);
   const real = (m) => m.role === 'user' && !textOf(m.content).startsWith('[CAELIX');
   let at = messages.length - 1; while (at >= 0 && !real(messages[at])) at--;
   const last = messages[messages.length - 1];
@@ -472,4 +473,4 @@ async function chat({ root, model, messages, tools, signal, onText, onThinking, 
   return result;
 }
 
-module.exports = { cleanPage, endCleanly, SOL_SYSTEM, forget, chat, repeatCut, plan, validate, intent, codeFile, pageCount, trim, OPTIONS, PAGE_BREAK };
+module.exports = { cleanPage, endCleanly, ARKA_SYSTEM, forget, chat, repeatCut, plan, validate, intent, codeFile, pageCount, trim, OPTIONS, PAGE_BREAK };
